@@ -1,0 +1,282 @@
+"""One-shot, manual TKCS runtime controller."""
+
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+import sys
+import time
+
+from macos import (Layout, Mac, PORTS, Refused, check_private, memory, output,
+                   validate_runtime, worker_home, write_file)
+
+MODES = {"coding": "ollama", "documents": "granite", "standby": None}
+STOP_TIMEOUT = 60
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def observed(runtimes):
+    active = [name for name, runtime in runtimes.items() if runtime["active"]]
+    if len(active) > 1 or any(r["unmanaged_pids"] for r in runtimes.values()):
+        return "inconsistent"
+    if not active:
+        return "standby"
+    if not runtimes[active[0]]["healthy"]:
+        return "unhealthy"
+    return "coding" if active[0] == "ollama" else "documents"
+
+
+def discover(mac, deadline=None):
+    runtimes, errors, pids = mac.observe(deadline)
+    if errors:
+        raise Refused(", ".join(errors))
+    return runtimes, pids
+
+
+def validate_agents(layout):
+    for name in PORTS:
+        layout.plist(name)
+
+
+class Journal:
+    def __init__(self, layout):
+        self.path = layout.current / "state.json"
+        self.log = layout.current / "transitions.jsonl"
+
+    def read(self, locked):
+        if not self.path.exists():
+            return dict(requested_mode=None, transition_state="idle", transition_timestamp=None,
+                        last_transition_result=None, error=None, release_pids=[])
+        check_private(self.path)
+        try:
+            state = json.loads(self.path.read_bytes())
+            if (len(state) != 6 or state["requested_mode"] not in MODES or
+                    state["transition_state"] not in ("idle", "in_progress") or
+                    state["last_transition_result"] not in (None, "success", "failed") or
+                    not isinstance(state["transition_timestamp"], str) or
+                    not isinstance(state["release_pids"], list) or
+                    not all(isinstance(p, int) for p in state["release_pids"]) or
+                    not isinstance(state["error"], (str, type(None)))):
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            raise Refused("invalid controller state") from None
+        if locked and state["transition_state"] == "in_progress":
+            state.update(transition_state="interrupted", last_transition_result="interrupted",
+                         error="transition interrupted; inspect both runtimes before recovery")
+        return state
+
+    def audit(self, mode, event, error=None):
+        record = dict(timestamp=now(), mode=mode, event=event, error=error)
+        fd = os.open(self.log, os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "a") as stream:
+            check_private(self.log)
+            stream.write(json.dumps(record) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+
+    def record(self, mode, result=None, error=None, release_pids=()):
+        state = dict(requested_mode=mode, transition_timestamp=now(), release_pids=list(release_pids),
+                     transition_state="idle" if result else "in_progress",
+                     last_transition_result=result, error=error)
+        write_file(self.path, json.dumps(state).encode())
+        self.audit(mode, result or "started", error)
+
+
+def orphaned(state, runtimes, pids):
+    # A descendant may change its command or get reparented during bootout.
+    # Carry the original PID evidence through failures and interruptions.
+    pending = set(state["release_pids"]) & pids
+    for runtime in runtimes.values():
+        pending.difference_update(runtime["process_pids"])
+    return pending
+
+
+def status(mac):
+    layout = mac.layout
+    with layout.lock(shared=True) as locked:
+        journal = Journal(layout)
+        runtimes, errors, pids = mac.observe()
+        try:
+            state = journal.read(locked)
+            if orphaned(state, runtimes, pids):
+                errors.append("previous runtime PIDs still present outside expected process tree")
+        except (Refused, OSError):
+            state = dict(requested_mode=None, transition_state="unknown",
+                         transition_timestamp=None, last_transition_result=None,
+                         error="cannot read controller state", release_pids=[])
+        actual = "unknown" if errors else observed(runtimes)
+        for name in PORTS:
+            try:
+                layout.plist(name)
+            except Refused as exc:
+                errors.append(str(exc))
+        if state["error"]:
+            errors.append(state["error"])
+        if not locked:
+            errors.append("controller busy; snapshot may be changing")
+        if actual == "inconsistent":
+            errors.append("both runtimes active or unmanaged processes present")
+        if actual == "unhealthy":
+            errors.append("active runtime is not ready or ownership is unverified")
+        if actual != state["requested_mode"]:
+            errors.append("observed mode differs from requested mode")
+        return dict(schema_version=1, **state, observed_mode=actual, busy=not locked,
+                    runtimes=runtimes, memory=memory(), errors=errors,
+                    healthy=not errors and state["last_transition_result"] == "success")
+
+
+def plan(runtimes, target):
+    if observed(runtimes) == "inconsistent":
+        raise Refused("both runtimes active or unmanaged processes present")
+    outgoing = next((name for name, r in runtimes.items() if r["active"]), None)
+    if outgoing:
+        job = runtimes[outgoing]
+        if not job["managed"]:
+            raise Refused("active runtime has no verified launchd process")
+        if job["endpoint"] != "closed" and not job["listener_pids"]:
+            raise Refused("cannot verify endpoint ownership")
+    if target == outgoing and (not target or runtimes[target]["healthy"]):
+        return None, None
+    return outgoing, target
+
+
+def wait_for_stop(mac, outgoing, old_pids, deadline):
+    while time.monotonic() < deadline:
+        runtimes, pids = discover(mac, deadline)
+        if any(r["active"] for name, r in runtimes.items() if name != outgoing):
+            raise Refused("another runtime appeared during shutdown")
+        if (runtimes[outgoing]["launchd_state"] == "unloaded"
+                and not runtimes[outgoing]["active"] and not old_pids & pids):
+            return
+        time.sleep(0.5)
+    raise Refused(f"{outgoing} did not fully stop before timeout")
+
+
+def start(mac, target, timeout):
+    deadline = time.monotonic() + timeout
+    runtimes, _ = discover(mac, deadline)
+    if observed(runtimes) != "standby":
+        raise Refused("host no longer idle before startup")
+    if runtimes[target]["launchd_state"] == "unloaded":
+        mac.change("bootstrap", target, deadline)
+        runtimes, _ = discover(mac, deadline)
+    if observed(runtimes) != "standby" or runtimes[target]["launchd_state"] != "not running":
+        raise Refused("unexpected state before kickstart")
+    mac.change("kickstart", target, deadline)
+    while time.monotonic() < deadline:
+        runtimes, _ = discover(mac, deadline)
+        if any(r["active"] for name, r in runtimes.items() if name != target):
+            raise Refused("another runtime appeared during startup")
+        # A fork between launchctl print, ps and lsof can transiently look
+        # unmanaged. Wait for positive ownership, never issue a second start.
+        if runtimes[target]["healthy"]:
+            return
+        time.sleep(0.5)
+    raise Refused(f"{target} readiness timeout")
+
+
+def transition(mac, mode, drained=False, dry_run=False, timeout=180, recover=False):
+    layout = mac.layout
+    journal = Journal(layout)
+    with layout.lock():
+        try:
+            previous = journal.read(locked=True)
+            runtimes, pids = discover(mac)
+            if orphaned(previous, runtimes, pids):
+                raise Refused("previous runtime PIDs still present outside expected process tree")
+            validate_agents(layout)
+            outgoing, incoming = plan(runtimes, MODES[mode])
+            if incoming:
+                mac.check_enabled(incoming)
+                validate_runtime(layout.plist(incoming))
+            interrupted = previous["transition_state"] == "interrupted"
+            if (not outgoing and not incoming and previous["requested_mode"] == mode
+                    and previous["last_transition_result"] == "success"):
+                return f"{mode} already verified"
+            actions = []
+            if outgoing:
+                actions.append(f"stop {outgoing} and verify release (--drained required)")
+            if incoming:
+                actions.append(f"start {incoming} and verify readiness")
+            if dry_run:
+                prefix = "recovery requires --recover; " if interrupted else ""
+                return prefix + ", ".join(actions + [f"record {mode}"])
+            if interrupted and not recover:
+                raise Refused("interrupted transition; inspect status and specify --recover")
+            if outgoing and not drained:
+                raise Refused("confirm outgoing workload drained with --drained")
+        except Refused as exc:
+            if not dry_run:
+                journal.audit(mode, "refused", str(exc))
+            raise
+
+        release = runtimes[outgoing]["process_pids"] if outgoing else []
+        journal.record(mode, release_pids=release)
+        try:
+            if outgoing:
+                deadline = time.monotonic() + STOP_TIMEOUT
+                mac.change("bootout", outgoing, deadline)
+                wait_for_stop(mac, outgoing, set(release), deadline)
+                release = []
+            if incoming:
+                start(mac, incoming, timeout)
+        except (Refused, OSError) as exc:
+            message = str(exc) if isinstance(exc, Refused) else "local I/O failure"
+            journal.record(mode, "failed", message, release)
+            raise
+        journal.record(mode, "success")
+        return f"{mode} verified"
+
+
+def arguments(argv):
+    parser = argparse.ArgumentParser(prog="tkcs-inferencectl", allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("status", allow_abbrev=False).add_argument("--json", action="store_true")
+    commands.add_parser("health")
+    logs = commands.add_parser("logs")
+    logs.add_argument("runtime", choices=PORTS)
+    mode = commands.add_parser("mode", allow_abbrev=False)
+    mode.add_argument("mode", choices=MODES)
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--drained", action="store_true", help="confirm outgoing workload is drained")
+    mode.add_argument("--recover", action="store_true", help="acknowledge an interrupted transition")
+    mode.add_argument("--timeout", type=int, default=180, help="startup seconds (1-900)")
+    args = parser.parse_args(argv)
+    if args.command == "mode" and not 1 <= args.timeout <= 900:
+        parser.error("--timeout must be 1-900 seconds")
+    return args
+
+
+def main(argv=None):
+    args = arguments(argv)
+    try:
+        layout = Layout(worker_home())
+        check_private(layout.current, directory=True)
+        mac = Mac(layout)
+        if args.command == "mode":
+            print(transition(mac, args.mode, args.drained, args.dry_run, args.timeout, args.recover))
+        elif args.command == "logs":
+            job = layout.plist(args.runtime)
+            for key in ("StandardOutPath", "StandardErrorPath"):
+                print(output(["/usr/bin/tail", "-n", "100", job[key]]), end="")
+        else:
+            report = status(mac)
+            if args.command == "status" and args.json:
+                print(json.dumps(report, sort_keys=True))
+            else:
+                print(f"requested={report['requested_mode']} observed={report['observed_mode']} "
+                      f"transition={report['transition_state']} healthy={report['healthy']}")
+                for name, runtime in report["runtimes"].items():
+                    print(f"{name}: {runtime['launchd_state']} pid={runtime['pid']} "
+                          f"endpoint={runtime['endpoint']} unmanaged={runtime['unmanaged_pids']}")
+                for error in report["errors"]:
+                    print(error)
+            if args.command == "health" and not report["healthy"]:
+                return 1
+        return 0
+    except (Refused, OSError) as exc:
+        print(str(exc) if isinstance(exc, Refused) else "local I/O failure", file=sys.stderr)
+        return 1

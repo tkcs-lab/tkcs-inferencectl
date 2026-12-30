@@ -1,0 +1,450 @@
+"""Simulate macOS at the command/socket boundary, using real temporary files and flock."""
+
+from contextlib import redirect_stdout, redirect_stderr
+import io
+import json
+import os
+from pathlib import Path
+import plistlib
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch, MagicMock
+
+import controller as ctl
+import deploy
+import macos
+from macos import Layout, Mac, Refused
+
+
+class SimulatedHost:
+    def __init__(self, mac):
+        self.mac = mac
+        self.jobs = {}  # absent = unloaded, None = loaded but dormant
+        self.extra = {}
+        self.changes = []
+        self.endpoints = {}
+        self.failure = None
+        self.domain = True
+        self.unhealthy = set()
+        self.stuck = False
+        self.disabled = ""
+        self.granite_health = '{"status":"ok"}'
+        self.stuck_endpoint = False
+
+    def processes(self):
+        table = {os.getpid(): (1, "tkcs-inferencectl")}
+        if self.jobs.get("ollama"):
+            table[41] = (1, "/opt/homebrew/bin/ollama serve")
+            table[42] = (41, "/opt/homebrew/bin/ollama runner --model /cache/file")
+        if self.jobs.get("granite"):
+            table[51] = (1, "/bin/bash /local/start-model.sh")
+            table[52] = (51, "python /local/serve_granite.py")
+        return {**table, **self.extra}
+
+    def listening(self, port):
+        name = "ollama" if port == 11434 else "granite"
+        if name in self.endpoints:
+            return self.endpoints[name]
+        if self.jobs.get(name):
+            return 41 if name == "ollama" else 52
+        return None
+
+    def connect(self, address, timeout):
+        if not self.listening(address[1]):
+            raise ConnectionRefusedError
+        return MagicMock()
+
+    def launchctl(self, action, *args):
+        if not self.domain:
+            return 113, "", "Could not find domain"
+        if list(args) == [self.mac.domain]:
+            return 0, self.disabled, ""
+        name = "ollama" if "name.tkcs.ollama" in args[-1] else "granite"
+        path = self.mac.layout.agents[name]
+        label = "name.tkcs." + name
+        if action == "bootstrap":
+            assert args == (self.mac.domain, str(path))
+        else:
+            assert args == (f"{self.mac.domain}/{label}",)
+        if action == "print":
+            if name not in self.jobs:
+                return 113, "", f'Could not find service "{label}" in domain for user gui: 501'
+            pid = self.jobs[name]
+            state = "not running" if pid is None else "running"
+            data = f"\tpath = {path}\n\tstate = {state}\n"
+            return 0, data + (f"\tpid = {pid}\n" if pid else ""), ""
+        self.changes.append((action, name))
+        if self.failure == action:
+            return 5, "", "private launch error"
+        if action == "bootout":
+            del self.jobs[name]
+            if self.stuck_endpoint:
+                self.endpoints[name] = 99
+            if self.stuck:
+                self.extra[42] = (1, "ollama runner --model residual")
+        elif action == "bootstrap":
+            assert name not in self.jobs
+            self.jobs[name] = None
+        elif action == "kickstart":
+            assert self.jobs[name] is None
+            self.jobs[name] = 41 if name == "ollama" else 51
+        else:
+            raise AssertionError(action)
+        return 0, "", ""
+
+    def run(self, argv, deadline=None, timeout=5):
+        def result(code=0, out="", err=""):
+            return subprocess.CompletedProcess(argv, code, out, err)
+
+        if argv[0] == "/bin/launchctl":
+            return result(*self.launchctl(*argv[1:]))
+        if argv[0] == "/bin/ps":
+            return result(out="".join(f"{p} {parent} {cmd}\n"
+                                      for p, (parent, cmd) in self.processes().items()))
+        if argv[0] == "/usr/sbin/lsof":
+            pid = self.listening(int(argv[3].split(":")[1]))
+            return result(out=str(pid)) if pid else result(1)
+        if argv[0] == "/usr/bin/curl":
+            assert "--noproxy" in argv and "-q" == argv[1]
+            name = "ollama" if argv[-1].endswith("/api/ps") else "granite"
+            if name in self.unhealthy:
+                return result(out="busy\n503")
+            if name == "ollama":
+                return result(out='{"models":[{"name":"qwen4:coder64k","extra":"private"}]}\n200')
+            assert argv[-1].endswith("/healthz")
+            return result(out=self.granite_health + "\n200")
+        if argv[0] == "/usr/sbin/sysctl":
+            return result(out="1" if argv[-1].startswith("kern.") else "used = 20.00M")
+        if argv[0] == "/usr/bin/tail":
+            assert argv[1:3] == ["-n", "100"]
+            return result(out="log line\n")
+        raise AssertionError(argv)
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = self.home = Path(tmp.name)
+        layout = self.layout = Layout(home)
+        self.mac = Mac(layout)
+        self.host = SimulatedHost(self.mac)
+        layout.root.mkdir(parents=True, mode=0o700)
+        self.path = layout.agents["ollama"]
+        self.path.parent.mkdir(parents=True)
+        self.granite = home / "Granite & local"
+        self.granite.mkdir()
+        (self.granite / "serve_granite.py").touch()
+        for exe in (home / "ollama", self.granite / "start-model.sh"):
+            exe.write_text("#!/bin/sh\nexit 1\n")
+            exe.chmod(0o700)
+        self.cache = home / "hub"
+        self.snapshot = (self.cache / "models--ibm-granite--granite-docling-v2-2b"
+                         / "snapshots" / macos.REVISION)
+        self.snapshot.mkdir(parents=True)
+        (self.snapshot / "config.json").touch()
+        (self.snapshot / "model.safetensors").touch()
+        self.original = plistlib.dumps({
+            "Label": "name.tkcs.ollama",
+            "ProgramArguments": [str(home / "ollama"), "serve"],
+            "RunAtLoad": True, "KeepAlive": {"SuccessfulExit": False},
+            "EnvironmentVariables": {"OLLAMA_KEEP_ALIVE": "-1", "TEST": "private"},
+            "StandardOutPath": str(home / "stdout"),
+            "StandardErrorPath": str(home / "stderr"),
+        }, fmt=plistlib.FMT_BINARY)
+        self.path.write_bytes(self.original)
+        self.path.chmod(0o644)
+        for mock in (patch.object(deploy, "OLLAMA", str(home / "ollama")),
+                     patch.object(ctl, "worker_home", return_value=home),
+                     patch.object(macos, "run", self.host.run),
+                     patch.object(macos.socket, "socket"),
+                     patch.object(macos.socket, "create_connection", self.host.connect)):
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def install(self):
+        with self.layout.lock():
+            deploy.install(self.mac, self.granite, self.cache)
+
+
+class Transitions(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.install()
+        self.journal = ctl.Journal(self.layout)
+
+    def select(self, mode, **kwargs):
+        return ctl.transition(self.mac, mode, **kwargs)
+
+    def report(self):
+        return ctl.status(self.mac)
+
+    def cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err), patch.object(sys, "stdin", None):
+            code = ctl.main(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_round_trip_and_standby(self):
+        self.host.jobs["ollama"] = None  # login auto-registration
+        self.select("coding")
+        self.select("documents", drained=True)
+        self.assertEqual(self.report()["observed_mode"], "documents")
+        self.select("coding", drained=True)
+        self.assertEqual(self.report()["observed_mode"], "coding")
+        self.select("standby", drained=True)
+        self.assertEqual(self.host.changes, [
+            ("kickstart", "ollama"),
+            ("bootout", "ollama"), ("bootstrap", "granite"), ("kickstart", "granite"),
+            ("bootout", "granite"), ("bootstrap", "ollama"), ("kickstart", "ollama"),
+            ("bootout", "ollama")])
+        self.assertTrue(self.report()["healthy"])
+        self.assertEqual(self.host.jobs, {})
+
+    def test_documents_standby_and_idempotence(self):
+        self.select("documents")
+        audit = self.journal.log.read_bytes()
+        self.select("documents")
+        self.assertEqual(self.journal.log.read_bytes(), audit)
+        self.select("standby", drained=True)
+        self.select("standby")
+        self.assertEqual(len(self.host.changes), 3)
+        self.assertEqual(self.report()["observed_mode"], "standby")
+
+    def test_dry_run_and_required_acknowledgement(self):
+        self.host.jobs["ollama"] = 41
+        self.assertIn("--drained", self.select("documents", dry_run=True))
+        self.assertFalse(self.journal.log.exists())
+        for mode in ("standby", "documents"):
+            with self.assertRaisesRegex(Refused, "--drained"):
+                self.select(mode)
+        self.assertFalse(self.journal.path.exists())
+        self.assertFalse(self.host.changes)
+
+    def test_competing_process_and_busy_status(self):
+        with self.layout.lock():
+            self.journal.record("coding")
+            report = self.report()
+            self.assertTrue(report["busy"])
+            self.assertEqual(report["transition_state"], "in_progress")
+            child = subprocess.run([sys.executable, "-c", """
+from controller import transition
+from macos import Mac, Layout, Refused
+from pathlib import Path
+import sys
+try:
+    transition(Mac(Layout(Path(sys.argv[1]))), "documents")
+except Refused as exc:
+    print(exc)
+""", str(self.home)], cwd=deploy.SOURCE, stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True, timeout=5, check=True)
+            self.assertIn("holds the lock", child.stdout)
+
+    def test_failed_bootout(self):
+        self.host.jobs["ollama"] = 41
+        self.host.failure = "bootout"
+        with self.assertRaises(Refused):
+            self.select("documents", drained=True)
+        self.assertEqual(self.host.changes, [("bootout", "ollama")])
+        report = self.report()
+        self.assertEqual(report["requested_mode"], "documents")
+        self.assertEqual(report["observed_mode"], "coding")
+        self.assertFalse(report["healthy"])
+        self.assertNotIn("private", self.journal.log.read_text())
+
+    def test_runner_and_port_must_disappear(self):
+        self.host.stuck = True
+        self.host.jobs["ollama"] = 41
+        with patch.object(ctl, "STOP_TIMEOUT", 0.1), self.assertRaisesRegex(Refused, "fully stop"):
+            self.select("documents", drained=True)
+        self.assertEqual(self.host.changes, [("bootout", "ollama")])
+        self.host.extra[42] = (1, "renamed worker process")
+        with self.assertRaisesRegex(Refused, "PIDs"):
+            self.select("documents", recover=True)
+        self.host.extra.clear()
+        self.host.endpoints["ollama"] = 98
+        with self.assertRaisesRegex(Refused, "unmanaged"):
+            self.select("documents")
+        self.assertEqual(len(self.host.changes), 1)
+
+    def test_endpoint_lingers_after_all_tracked_processes_exit(self):
+        self.host.jobs["granite"] = 51
+        self.host.stuck_endpoint = True
+        with patch.object(ctl, "STOP_TIMEOUT", 0.1), self.assertRaisesRegex(Refused, "fully stop"):
+            self.select("coding", drained=True)
+        self.assertEqual(self.host.changes, [("bootout", "granite")])
+
+    def test_disabled_target_and_incomplete_cache_refused_before_stop(self):
+        self.host.jobs["ollama"] = 41
+        self.host.disabled = '"name.tkcs.granite" => disabled'
+        with self.assertRaisesRegex(Refused, "disabled"):
+            self.select("documents", drained=True)
+        self.host.disabled = ""
+        (self.snapshot / "config.json").unlink()
+        with self.assertRaisesRegex(Refused, "cache"):
+            self.select("documents", drained=True)
+        self.assertFalse(self.host.changes)
+
+    def test_granite_requires_positive_health(self):
+        self.host.jobs["granite"] = 51
+        for response in ("{}", "oops", '{"ready":false}', '{"ok":true,"revision":"other"}',
+                         '{"model":"wrong","status":"ready"}'):
+            self.host.granite_health = response
+            self.assertEqual(self.report()["observed_mode"], "unhealthy")
+        self.host.granite_health = "ok"
+        self.assertEqual(self.report()["observed_mode"], "documents")
+
+    def test_startup_error_no_fallback(self):
+        self.host.jobs["granite"] = 51
+        self.host.failure = "kickstart"
+        with self.assertRaises(Refused):
+            self.select("coding", drained=True)
+        self.assertEqual(self.host.jobs, {"ollama": None})
+        report = self.report()
+        self.assertEqual(report["last_transition_result"], "failed")
+        self.assertEqual(report["observed_mode"], "standby")
+
+    def test_timeout_unhealthy_restart_requires_drain(self):
+        self.host.unhealthy.add("granite")
+        with self.assertRaisesRegex(Refused, "readiness timeout"):
+            self.select("documents", timeout=0.1)
+        self.assertEqual(self.report()["observed_mode"], "unhealthy")
+        self.assertEqual(self.cli("health")[0], 1)
+        with self.assertRaisesRegex(Refused, "--drained"):
+            self.select("documents")
+        self.select("standby", drained=True)
+        self.assertEqual(self.host.jobs, {})
+
+    def test_interruption_and_recovery(self):
+        with patch.object(self.mac, "change", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.select("documents")
+        self.assertEqual(self.report()["transition_state"], "interrupted")
+        with self.assertRaisesRegex(Refused, "--recover"):
+            self.select("standby")
+        self.select("standby", recover=True)
+        self.assertTrue(self.report()["healthy"])
+
+    def test_unmanaged_and_both_active(self):
+        self.host.jobs["ollama"] = 41
+        for cmd in ("python /local/serve_granite.py", "/usr/bin/ollama runner", "ollama serve"):
+            self.host.extra[88] = (1, cmd)
+            with self.assertRaises(Refused):
+                self.select("standby", drained=True)
+        self.host.extra.clear()
+        self.host.jobs["granite"] = 51
+        self.assertEqual(self.report()["observed_mode"], "inconsistent")
+        with self.assertRaises(Refused):
+            self.select("coding", drained=True)
+        self.assertFalse(self.host.changes)
+
+    def test_missing_and_modified_agent(self):
+        self.host.jobs["ollama"] = 41
+        path = self.layout.agents["granite"]
+        path.unlink()
+        with self.assertRaisesRegex(Refused, "missing"):
+            self.select("documents", drained=True)
+        path.write_bytes(b"edited")
+        with self.assertRaisesRegex(Refused, "changed"):
+            self.select("documents", drained=True)
+        self.assertFalse(self.host.changes)
+
+    def test_unknown_domain_or_port(self):
+        self.host.domain = False
+        self.assertEqual(self.report()["observed_mode"], "unknown")
+        with self.assertRaises(Refused):
+            self.select("coding")
+        self.host.domain = True
+        with patch.object(macos.socket, "create_connection", side_effect=TimeoutError):
+            with self.assertRaisesRegex(Refused, "unknown"):
+                self.select("coding")
+        self.assertFalse(self.host.changes)
+
+    def test_noninteractive_json_logs_and_health(self):
+        self.assertEqual(self.cli("mode", "coding")[0], 0)
+        code, stdout, stderr = self.cli("status", "--json")
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertNotIn("private", stdout)
+        data = json.loads(stdout)
+        self.assertEqual(data["schema_version"], 1)
+        self.assertEqual(data["memory"]["pressure"], "normal")
+        self.assertEqual(data["memory"]["swap_used_bytes"], 20 * 1024**2)
+        self.assertEqual(data["runtimes"]["granite"]["configured_revision"], macos.REVISION)
+        self.assertEqual(data["runtimes"]["ollama"]["loaded_models"], [{"name": "qwen4:coder64k"}])
+        self.assertEqual(self.cli("health")[0], 0)
+        for name in macos.PORTS:
+            self.assertEqual(self.cli("logs", name), (0, "log line\nlog line\n", ""))
+        self.host.jobs.clear()
+        self.assertEqual(self.cli("health")[0], 1)
+        self.assertEqual(self.report()["observed_mode"], "standby")
+        for path in [self.journal.path, self.journal.log]:
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_strict_cli(self):
+        for args in [("mode", "coding;id"), ("mode", "coding", "--dr"),
+                     ("logs", "/tmp/file"), ("mode", "coding", "--timeout", "0")]:
+            with self.assertRaises(SystemExit) as exc:
+                self.cli(*args)
+            self.assertEqual(exc.exception.code, 2)
+        self.assertFalse(self.host.changes)
+
+
+class Deployment(Fixture):
+    def test_install_repeat_restore(self):
+        self.install()
+        self.install()
+        job = self.layout.plist("ollama")
+        expected = plistlib.loads(self.original)
+        expected.update(KeepAlive=False, RunAtLoad=False)
+        self.assertEqual(job, expected)
+        granite = self.layout.plist("granite")
+        self.assertEqual(granite["WorkingDirectory"], str(self.granite))
+        self.assertEqual(granite["EnvironmentVariables"]["HF_HUB_OFFLINE"], "1")
+        self.assertFalse(granite["KeepAlive"] or granite["RunAtLoad"])
+        cli = self.layout.current / "tkcs-inferencectl"
+        proc = subprocess.run([cli, "--help"], cwd="/", stdin=subprocess.DEVNULL,
+                              capture_output=True, env={}, check=True)
+        self.assertIn(b"status", proc.stdout)
+        deploy.uninstall(self.mac)
+        deploy.uninstall(self.mac)
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o644)
+        self.assertFalse(cli.exists())
+        self.assertFalse(self.host.changes)
+
+    def test_install_refuses_live_experiment_and_missing_cache(self):
+        self.host.extra[92] = (1, "python serve_granite.py")
+        with self.assertRaisesRegex(Refused, "maintenance"):
+            self.install()
+        self.host.extra.clear()
+        (self.snapshot / "model.safetensors").unlink()
+        with self.assertRaisesRegex(Refused, "cache"):
+            self.install()
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.assertFalse(self.host.changes)
+
+    def test_refuse_launch_triggers_and_competing_agent(self):
+        original = plistlib.loads(self.original)
+        original["StartCalendarInterval"] = {}
+        self.path.write_bytes(plistlib.dumps(original))
+        with self.assertRaisesRegex(Refused, "triggers"):
+            self.install()
+        self.path.write_bytes(self.original)
+        self.path.with_name("name.tkcs.granite.plist").touch()
+        with self.assertRaisesRegex(Refused, "competing"):
+            self.install()
+        self.assertFalse(self.layout.current.exists())
+
+    def test_rollback_refuses_active_or_drifted(self):
+        self.install()
+        self.host.jobs["granite"] = 51
+        with self.assertRaisesRegex(Refused, "maintenance"):
+            deploy.uninstall(self.mac)
+        self.host.jobs.clear()
+        self.path.write_bytes(b"operator edits")
+        with self.assertRaisesRegex(Refused, "changed"):
+            deploy.uninstall(self.mac)
+        self.assertEqual(self.path.read_bytes(), b"operator edits")
+        self.assertFalse(self.host.changes)
