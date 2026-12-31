@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>name.tkcs.granite</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>@GRANITE_DIR@/start-model.sh</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>@GRANITE_DIR@</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>@HOME@</string>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>HF_HUB_CACHE</key>
+        <string>@HUB_CACHE@</string>
+        <key>HF_HUB_OFFLINE</key>
+        <string>1</string>
+        <key>TRANSFORMERS_OFFLINE</key>
+        <string>1</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>KeepAlive</key>
+    <false/>
+    <key>Umask</key>
+    <integer>63</integer>
+    <key>StandardOutPath</key>
+    <string>@STDOUT_DIR@/granite.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>@STDERR_DIR@/granite.err.log</string>
+</dict>
+</plist>
