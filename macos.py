@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import granite
+import runtime_manifest as rm
 
 
 HOST = "192.168.121.102"
@@ -65,12 +66,18 @@ class Layout:
     def __init__(self, home):
         self.home = home
         self.root = home / "Library/Application Support/TKCS/inferencectl"
+        self.releases = granite.releases(home)
+        self.pending = self.root / "activation.plist"
         self.current = self.root / "current"
         self.agents = {name: home / "Library/LaunchAgents" / f"name.tkcs.{name}.plist"
                        for name in PORTS}
 
     @contextmanager
     def lock(self, shared=False):
+        try:
+            granite.trusted(self.home, self.root)
+        except rm.Invalid as exc:
+            raise Refused(str(exc)) from None
         check_private(self.root, directory=True)
         fd = os.open(self.root / "transition.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
@@ -86,6 +93,21 @@ class Layout:
         finally:
             os.close(fd)
 
+    def installation(self):
+        try:
+            check_private(self.current, directory=True)
+            path = self.current / "manifest.json"
+            check_private(path)
+            record = rm.read_json(path)
+            selected = rm.release(record["selected"])
+            previous = record["previous"]
+            if previous is not None:
+                rm.require(isinstance(previous, dict) and rm.release(previous["release"]) != selected)
+                rm.digest(previous["granite"])
+            return record
+        except (rm.Invalid, KeyError, OSError):
+            raise Refused("invalid installation record") from None
+
     def plist(self, name):
         path = self.agents[name]
         try:
@@ -94,24 +116,32 @@ class Layout:
                     or info.st_mode & 0o022):
                 raise Refused(f"unsafe {name} LaunchAgent permissions")
             data = path.read_bytes()
-            manifest = json.loads((self.current / "manifest.json").read_bytes())
+            manifest = self.installation()
             if hashlib.sha256(data).hexdigest() != manifest[name]:
                 raise Refused(f"{name} LaunchAgent changed since installation")
             job = plistlib.loads(data)
             if (job["Label"] != "name.tkcs." + name or job.get("KeepAlive")
                     or job.get("RunAtLoad")):
                 raise ValueError
+            if name == "granite":
+                if (job["WorkingDirectory"] != str(self.releases / manifest["selected"])
+                        or job["EnvironmentVariables"]["HOME"] != str(self.home)):
+                    raise Refused("Granite selection disagrees with installed agent")
             return job
         except (OSError, ValueError, KeyError, TypeError, plistlib.InvalidFileException):
             raise Refused(f"missing or invalid {name} LaunchAgent") from None
 
 
-def validate_runtime(job):
+def validate_executable(job):
     name = job["Label"].split(".")[-1]
     executable = Path(job.get("Program", job["ProgramArguments"][0]))
     if not executable.is_absolute() or not executable.is_file() or not os.access(executable, os.X_OK):
         raise Refused(f"{name} executable missing or not executable")
-    if name == "granite":
+
+
+def validate_runtime(job):
+    validate_executable(job)
+    if job["Label"] == "name.tkcs.granite":
         try:
             granite.preflight(job)
         except granite.Invalid as exc:
@@ -178,7 +208,7 @@ def listeners(port, deadline):
     return set(map(int, pids))
 
 
-def probe(name, deadline):
+def probe(name, deadline, manifest):
     """Only a refused TCP connection counts as closed. Never follow redirects."""
     port = PORTS[name]
     timeout = 1 if deadline is None else min(1, max(0, deadline - time.monotonic()))
@@ -200,11 +230,11 @@ def probe(name, deadline):
     if response.returncode or code != "200":
         return "unhealthy", {}
     try:
-        data = json.loads(body, object_pairs_hook=granite.unique_fields)
+        data = json.loads(body, object_pairs_hook=rm.unique_fields)
     except (ValueError, RecursionError):
         data = None
     if name == "granite":
-        return granite.health(data)
+        return granite.health(data, manifest)
     if not isinstance(data, dict) or data.get("error") or not isinstance(data.get("models"), list):
         return "unhealthy", {}
     models = []
@@ -252,7 +282,7 @@ class Mac:
                 "bootout": [target], "kickstart": [target]}
         output([LAUNCHCTL, action, *args[action]], deadline)
 
-    def observe(self, deadline=None):
+    def observe(self, deadline=None, *, include_config=False):
         errors = []
         jobs = {}
         for name in PORTS:
@@ -274,6 +304,15 @@ class Mac:
             local = False
             errors.append("inference IP is not local")
 
+        # Only status needs the configured identity of a stopped Granite job.
+        # A failed identity lookup can deny readiness, never erase PID evidence.
+        manifest = None
+        if include_config or jobs["granite"][1] is not None:
+            try:
+                job = self.layout.plist("granite")
+                manifest, _ = granite.definition(job)
+            except (Refused, granite.Invalid):
+                pass
         runtimes = {}
         for name, port in PORTS.items():
             state, pid = jobs[name]
@@ -283,7 +322,7 @@ class Mac:
             try:
                 listening = listeners(port, deadline)
                 if local:
-                    endpoint, details = probe(name, deadline)
+                    endpoint, details = probe(name, deadline, manifest)
             except Refused as exc:
                 errors.append(f"{name}: {exc}")
             unmanaged = (matched | listening) - owned
@@ -301,10 +340,10 @@ class Mac:
             verified = bool(state == "running" and managed and not unmanaged
                             and (endpoint == "closed" or owned_listener))
             if name == "granite":
-                details = {**granite.identity_fields(), **details}
+                details = {**granite.identity_fields(manifest), **details}
                 if endpoint == "ready":
                     try:
-                        granite.configured_snapshot(self.layout.plist(name))
+                        granite.configured_snapshot(job, manifest)
                     except (Refused, granite.Invalid):
                         details["configuration_matches"] = False
                         endpoint = "unhealthy"

@@ -7,9 +7,16 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
+
+import bundle
+import controller
+import granite as adapter
+import runtime_manifest as rm
 
 from macos import Layout, Mac, Refused, check_private, validate_runtime, worker_home, write_file
 
@@ -32,13 +39,26 @@ def managed_ollama(original):
     return job
 
 
-def render_granite(home, ollama, directory, cache):
+def render_granite(home, ollama, directory, cache, pin=None):
+    if (directory != adapter.releases(home) / rm.release(directory.name)
+            or cache != adapter.hub(home)):
+        raise Refused("use the worker Granite releases and shared Hub cache")
+    adapter.trusted(home, directory)
+    check_private(directory, directory=True)
+    if pin is None:
+        receipt = directory / "approved.json"
+        check_private(receipt)
+        approval = rm.read_json(receipt)
+        pin = approval["sha256"]
+        rm.require(approval == receipt_data(directory, pin), "staged activation or interpreter changed")
     if not directory.is_absolute() or not cache.is_absolute():
         raise Refused("provide absolute Granite and hub cache paths")
     job = plistlib.loads((SOURCE / "deploy/name.tkcs.granite.plist").read_bytes())
     job["ProgramArguments"] = [str(directory / "start-model.sh")]
     job["WorkingDirectory"] = str(directory)
-    job["EnvironmentVariables"].update(HOME=str(home), HF_HUB_CACHE=str(cache))
+    job["EnvironmentVariables"].update(HOME=str(home), HF_HUB_CACHE=str(cache),
+                                       TKCS_RUNTIME_SHA256=rm.digest(pin),
+                                       **adapter.environment_pins(directory))
     for key in ("StandardOutPath", "StandardErrorPath"):
         folder = Path(ollama[key]).parent
         info = folder.lstat()
@@ -65,7 +85,49 @@ def read_original(path):
     return path.read_bytes(), stat.S_IMODE(info.st_mode)
 
 
+def receipt_data(directory, pin):
+    return dict(sha256=rm.digest(pin), **adapter.environment_pins(directory))
+
+
+def candidate(layout, directory, pin=None):
+    data, _ = read_original(layout.agents["ollama"])
+    job = render_granite(layout.home, managed_ollama(data), directory, adapter.hub(layout.home), pin)
+    validate_runtime(job)
+    return job
+
+
+def stage(layout, source, pin):
+    m = bundle.verify(source, pin)
+    directory = layout.releases / m["release"]
+    for folder in (layout.releases.parent, layout.releases):
+        folder.mkdir(mode=0o700, exist_ok=True)
+        adapter.trusted(layout.home, folder)
+    bundle.check_python(m["python"])
+    independent_python(layout.home)
+    directory.mkdir(mode=0o700)  # No overwrite, resume or relocation of a partial venv.
+    write_file(directory / "staging.sha256", pin.encode())
+    for name in (*m["scripts"], "model.json", "runtime.json", "lock.json"):
+        write_file(directory / name, (source / name).read_bytes(),
+                   0o700 if name == "start-model.sh" else 0o600)
+    rm.load(directory, pin)
+    bundle.provision(directory, source, m)
+    candidate(layout, directory, pin)
+    write_file(directory / "approved.json", json.dumps(receipt_data(directory, pin)).encode())
+    return directory
+
+
+def independent_python(home):
+    executable = Path(sys.executable)
+    experiment = home / "kh16-r3"
+    if any(executable.is_relative_to(root)
+           or executable.resolve().is_relative_to(root.resolve())
+           or Path(sys.prefix).resolve().is_relative_to(root.resolve())
+           for root in (experiment, adapter.releases(home))):
+        raise Refused("use a permanent Python installation outside KH16 and Granite releases")
+
+
 def install(mac, directory, cache):
+    independent_python(mac.layout.home)
     layout = mac.layout
     current = layout.current
     path = layout.agents["ollama"]
@@ -96,13 +158,16 @@ def install(mac, directory, cache):
         "original.plist": original,
         "controller.py": (SOURCE / "controller.py").read_bytes(),
         "granite.py": (SOURCE / "granite.py").read_bytes(),
+        "runtime_manifest.py": (SOURCE / "runtime_manifest.py").read_bytes(),
         "macos.py": (SOURCE / "macos.py").read_bytes(),
         "tkcs-inferencectl": f"#!{python} -I\n".encode() + entry,
     }
     manifest = dict(mode=mode, original=hashlib.sha256(original).hexdigest(),
                     ollama=hashlib.sha256(managed).hexdigest(),
                     granite=hashlib.sha256(granite_data).hexdigest(),
-                    granite_path=str(granite_path))
+                    granite_path=str(granite_path), selected=directory.name, previous=None)
+    if current.exists():
+        manifest["previous"] = layout.installation()["previous"]
     files["manifest.json"] = json.dumps(manifest).encode()
     if current.exists():
         if any((current / key).read_bytes() != data for key, data in files.items()):
@@ -162,6 +227,95 @@ def uninstall(mac):
     print(f"Retained private backup and history in {archive}")
 
 
+def maintenance(mac, drained):
+    if not drained:
+        raise Refused("confirm workload drain with --drained")
+    state = controller.Journal(mac.layout).read(locked=True)
+    if state["transition_state"] != "idle" or state["release_pids"]:
+        raise Refused("reconcile the mode transition before changing packages")
+    require_offline(mac)
+    mac.layout.plist("ollama")
+
+
+def activate(mac, release, drained):
+    layout = mac.layout
+    controller.no_pending(layout)
+    maintenance(mac, drained)
+    record = layout.installation()
+    rollback = release is None
+    if rollback:
+        if not record["previous"]:
+            raise Refused("no previous Granite package")
+        release = record["previous"]["release"]
+    if release == record["selected"]:
+        raise Refused("Granite package already selected")
+    path = layout.agents["granite"]
+    layout.plist("granite")
+    old = path.read_bytes()
+    for module in ("controller.py", "granite.py", "runtime_manifest.py", "macos.py"):
+        if (layout.current / module).read_bytes() != (SOURCE / module).read_bytes():
+            raise Refused("activate using the installed controller revision")
+    job = candidate(layout, layout.releases / rm.release(release))
+    new = plistlib.dumps(job)
+    digest = hashlib.sha256(new).hexdigest()
+    previous = record["previous"]
+    if previous and release == previous["release"] and digest != previous["granite"]:
+        raise Refused("previous Granite package changed")
+    mac.check_enabled("granite")
+    maintenance(mac, drained)
+    layout.plist("granite")
+    audit = controller.Journal(layout)
+    event = "rollback" if rollback else "activate"
+    audit.audit("standby", f"{event} {release} started")
+    # The installation record is the commit point. In either crash window
+    # recovery can identify its exact plist without trusting a staged package.
+    write_file(layout.pending, plistlib.dumps([old, new]))
+    write_file(path, new)
+    record.update(previous=dict(release=record["selected"], granite=record["granite"]),
+                  selected=release, granite=digest)
+    write_file(layout.current / "manifest.json", json.dumps(record).encode())
+    layout.pending.unlink()
+    audit.audit("standby", f"{event} {release} committed")
+
+
+def recover_activation(mac, drained):
+    layout = mac.layout
+    maintenance(mac, drained)
+    check_private(layout.pending)
+    pair = plistlib.loads(layout.pending.read_bytes())
+    path = layout.agents["granite"]
+    live, _ = read_original(path)
+    digest = layout.installation()["granite"]
+    if not isinstance(pair, list) or len(pair) != 2 or live not in pair:
+        raise Refused("review interrupted activation and live plist")
+    committed, = [data for data in pair if hashlib.sha256(data).hexdigest() == digest]
+    if live != committed:
+        write_file(path, committed)
+    layout.plist("granite")
+    layout.pending.unlink()
+    controller.Journal(layout).audit("standby", "activation reconciled")
+
+
+def remove_release(mac, release, drained):
+    layout = mac.layout
+    controller.no_pending(layout)
+    directory = layout.releases / rm.release(release)
+    adapter.trusted(layout.home, directory)
+    check_private(directory, directory=True)
+    marker = directory / "staging.sha256"
+    check_private(marker)
+    rm.digest(marker.read_text())
+    if layout.current.exists():
+        maintenance(mac, drained)
+        layout.plist("granite")
+        record = layout.installation()
+        if release in (record["selected"], (record["previous"] or {}).get("release")):
+            raise Refused("cannot remove selected or rollback release")
+    elif layout.agents["granite"].exists() or (directory / "approved.json").exists():
+        raise Refused("only incomplete staging can be removed before installation")
+    shutil.rmtree(directory)
+
+
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     commands = parser.add_subparsers(dest="action", required=True)
@@ -170,29 +324,50 @@ def main():
         add.add_argument("--granite-dir", type=Path, required=True)
         add.add_argument("--hub-cache", type=Path, required=True)
     commands.add_parser("uninstall")
+    add = commands.add_parser("stage", allow_abbrev=False)
+    add.add_argument("bundle", type=Path)
+    add.add_argument("sha256")
+    for action in ("activate", "rollback", "recover-activation", "remove"):
+        add = commands.add_parser(action, allow_abbrev=False)
+        if action in ("activate", "remove"):
+            add.add_argument("release")
+        add.add_argument("--drained", action="store_true", required=True)
     args = parser.parse_args()
     try:
         layout = Layout(worker_home())
-        if args.action == "check-granite":
-            data, _ = read_original(layout.agents["ollama"])
-            job = render_granite(layout.home, managed_ollama(data), args.granite_dir, args.hub_cache)
-            validate_runtime(job)
-            print("Granite offline preflight passed")
-            return 0
         if args.action == "uninstall" and not layout.root.exists():
             return 0
-        layout.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for folder in (layout.root.parent.parent, layout.root.parent, layout.root):
+            adapter.trusted(layout.home, folder.parent)
+            folder.mkdir(mode=0o700, exist_ok=True)
+        adapter.trusted(layout.home, layout.root)
         with layout.lock():
             mac = Mac(layout)
-            if args.action == "install":
+            if args.action != "recover-activation":
+                controller.no_pending(layout)
+            if args.action == "stage":
+                print(stage(layout, args.bundle, args.sha256))
+            elif args.action == "check-granite":
+                if args.hub_cache != adapter.hub(layout.home):
+                    raise Refused("use the worker shared Hub cache")
+                candidate(layout, args.granite_dir)
+                print("Granite offline preflight passed")
+            elif args.action == "install":
                 install(mac, args.granite_dir, args.hub_cache)
                 print(layout.current / "tkcs-inferencectl")
-            else:
+            elif args.action == "uninstall":
                 uninstall(mac)
+            elif args.action == "remove":
+                remove_release(mac, args.release, args.drained)
+            elif args.action == "recover-activation":
+                recover_activation(mac, args.drained)
+            else:
+                activate(mac, getattr(args, "release", None), args.drained)
         return 0
-    except Refused as exc:
+    except (Refused, rm.Invalid) as exc:
         print(exc, file=sys.stderr)
-    except (OSError, KeyError, ValueError, TypeError, plistlib.InvalidFileException):
+    except (OSError, KeyError, ValueError, TypeError, RuntimeError,
+            subprocess.CalledProcessError, plistlib.InvalidFileException):
         print("Review paths, permissions, backup and deployment inputs", file=sys.stderr)
     return 1
 

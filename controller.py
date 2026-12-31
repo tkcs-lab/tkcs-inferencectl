@@ -7,8 +7,11 @@ import os
 import sys
 import time
 
+import granite
+import runtime_manifest as rm
+
 from macos import (Layout, Mac, PORTS, Refused, check_private, memory, output,
-                   validate_runtime, worker_home, write_file)
+                   validate_executable, validate_runtime, worker_home, write_file)
 
 MODES = {"coding": "ollama", "documents": "granite", "standby": None}
 STOP_TIMEOUT = 60
@@ -45,9 +48,23 @@ def discover(mac, deadline=None):
     return runtimes, pids
 
 
+def no_pending(layout):
+    if os.path.lexists(layout.pending):
+        raise Refused("activation interrupted; use deploy.py recover-activation")
+
+
 def validate_agents(layout):
-    for name in PORTS:
-        layout.plist(name)
+    """Service identity and activation safety apply even when stopping a damaged runtime."""
+    no_pending(layout)
+    return {name: layout.plist(name) for name in PORTS}
+
+
+def recheck_start(layout, target):
+    """Repeat static checks after preflight without importing the runtime again."""
+    job = validate_agents(layout)[target]
+    validate_executable(job)
+    if target == "granite" and granite.inspect(job)["validation"] != "static_checks_passed":
+        raise Refused("Granite package changed or unavailable after preflight")
 
 
 class Journal:
@@ -103,11 +120,68 @@ def orphaned(state, runtimes, pids):
     return pending
 
 
+def package_status(layout, errors):
+    result = dict(selected=None, rollback=None, staged=[], incomplete=[],
+                  manifest=dict(validation="unchecked", dependencies="unchecked", assets="unchecked"),
+                  activation_pending=os.path.lexists(layout.pending))
+    if result["activation_pending"]:
+        errors.append("Granite activation pending")
+    try:
+        record = layout.installation()
+        result.update(selected=rm.release(record["selected"]),
+                      rollback=(record["previous"] or {}).get("release"))
+        result["manifest"] = granite.inspect(layout.plist("granite"))
+        if result["manifest"]["validation"] == "failed":
+            errors.append("Granite static validation failed")
+        for path in sorted(layout.releases.iterdir()):
+            if path.name in (result["selected"], result["rollback"]):
+                continue
+            try:
+                rm.release(path.name)
+                granite.trusted(layout.home, path)
+                check_private(path / "approved.json")
+                receipt = rm.read_json(path / "approved.json")
+                pin = rm.digest(receipt.get("sha256"))
+                rm.require(rm.regular(path / "staging.sha256", 64).read_bytes() == pin.encode())
+                manifest, _ = rm.load(path, pin)
+                rm.require(manifest["release"] == path.name)
+                result["staged"].append(path.name)
+            except (OSError, rm.Invalid, Refused):
+                result["incomplete"].append(path.name)
+    except (KeyError, OSError, rm.Invalid, Refused, TypeError):
+        errors.append("cannot inspect Granite package selection")
+    return result
+
+
+def mode_availability(mac, runtimes, controller_healthy, validation):
+    """Advisory only. Never run activation or imports from a status request."""
+    result = {}
+    for mode, target in MODES.items():
+        reason = None
+        if not controller_healthy:
+            reason = "controller_blocked"
+        elif target == "granite" and validation != "static_checks_passed":
+            reason = "package_unavailable"
+        elif target and runtimes[target]["active"]:
+            if not runtimes[target]["healthy"]:
+                reason = "runtime_unready"
+        elif target:
+            try:
+                mac.check_enabled(target)
+                validate_executable(mac.layout.plist(target))
+            except (Refused, OSError):
+                reason = "start_check_failed"
+        drain = any(name != target and runtime["active"] for name, runtime in runtimes.items())
+        result[mode] = dict(available=reason is None, reason=reason,
+                            requires_drain=drain if reason is None else None)
+    return result
+
+
 def status(mac):
     layout = mac.layout
     with layout.lock(shared=True) as locked:
         journal = Journal(layout)
-        runtimes, errors, pids = mac.observe()
+        runtimes, errors, pids = mac.observe(include_config=True)
         try:
             state = journal.read(locked)
             if orphaned(state, runtimes, pids):
@@ -123,6 +197,13 @@ def status(mac):
                 layout.plist(name)
             except Refused as exc:
                 errors.append(str(exc))
+        # Keep package eligibility, endpoint readiness and request history out
+        # of the verdict on whether lifecycle observations are trustworthy.
+        controller_healthy = (locked and not errors and owner in MODES
+                              and state["transition_state"] == "idle"
+                              and not os.path.lexists(layout.pending))
+        active = MODES.get(owner)
+        active_healthy = runtimes[active]["healthy"] if active else None
         if state["error"]:
             errors.append(state["error"])
         if not locked:
@@ -140,9 +221,19 @@ def status(mac):
                 errors.append("active runtime is not ready or ownership is unverified")
         if actual != state["requested_mode"]:
             errors.append("observed mode differs from requested mode")
-        return dict(schema_version=1, **state, observed_mode=actual, active_mode=owner, busy=not locked,
+        packages = package_status(layout, errors)
+        availability = mode_availability(mac, runtimes, controller_healthy,
+                                         packages["manifest"]["validation"])
+        for mode, details in availability.items():
+            if details["reason"] == "start_check_failed":
+                errors.append(f"{mode} start checks failed")
+        return dict(schema_version=1, controller_version="18.2b", granite_packages=packages,
+                    controller_healthy=controller_healthy, active_runtime_healthy=active_healthy,
+                    mode_availability=availability, **state, observed_mode=actual,
+                    active_mode=owner, busy=not locked,
                     runtimes=runtimes, memory=memory(), errors=errors,
-                    healthy=not errors and state["last_transition_result"] == "success")
+                    healthy=(controller_healthy and not errors
+                             and state["last_transition_result"] == "success"))
 
 
 def plan(runtimes, target):
@@ -183,12 +274,12 @@ def start(mac, target, timeout):
     if runtimes[target]["launchd_state"] == "not running":
         mac.change("bootout", target, deadline)
         wait_for_stop(mac, target, set(), deadline)
-    mac.layout.plist(target)
+    recheck_start(mac.layout, target)
     mac.change("bootstrap", target, deadline)
     runtimes, _ = discover(mac, deadline)
     if observed(runtimes) != "standby" or runtimes[target]["launchd_state"] != "not running":
         raise Refused("unexpected state before kickstart")
-    mac.layout.plist(target)
+    recheck_start(mac.layout, target)
     mac.change("kickstart", target, deadline)
     while time.monotonic() < deadline:
         runtimes, _ = discover(mac, deadline)
@@ -215,11 +306,11 @@ def transition(mac, mode, drained=False, dry_run=False, timeout=180, recover=Fal
             runtimes, pids = discover(mac)
             if orphaned(previous, runtimes, pids):
                 raise Refused("previous runtime PIDs still present outside expected process tree")
-            validate_agents(layout)
+            jobs = validate_agents(layout)
             outgoing, incoming = plan(runtimes, MODES[mode])
             if incoming:
                 mac.check_enabled(incoming)
-                validate_runtime(layout.plist(incoming))
+                validate_runtime(jobs[incoming])
             interrupted = previous["transition_state"] == "interrupted"
             if (not outgoing and not incoming and previous["requested_mode"] == mode
                     and previous["last_transition_result"] == "success"):
@@ -240,10 +331,18 @@ def transition(mac, mode, drained=False, dry_run=False, timeout=180, recover=Fal
                 raise Refused("confirm outgoing workload drained with --drained")
             # A dependency check can take seconds. Never stop from an old PID snapshot.
             if incoming and outgoing:
-                fresh, _ = discover(mac)
+                fresh, live = discover(mac)
                 if (plan(fresh, incoming) != (outgoing, incoming)
                         or fresh[outgoing]["pid"] != runtimes[outgoing]["pid"]):
                     raise Refused("runtime changed during preflight")
+                # Do not lose a still-live child that detached during preflight.
+                prior = set(runtimes[outgoing]["process_pids"]) | set(previous["release_pids"])
+                detached = (prior & live) - set(fresh[outgoing]["process_pids"])
+                if detached:
+                    message = "outgoing PIDs detached during preflight"
+                    journal.record(mode, "failed", message, sorted(prior))
+                    raise Refused(message)
+                recheck_start(layout, incoming)
                 runtimes = fresh
         except Refused as exc:
             if not dry_run:

@@ -14,8 +14,7 @@ from unittest.mock import patch, MagicMock
 
 import controller as ctl
 import deploy
-import granite
-from tests import kh16_fixture
+from tests import kh16_fixture as granite
 import macos
 from macos import Layout, Mac, Refused
 
@@ -140,12 +139,12 @@ class Fixture(unittest.TestCase):
         layout.root.mkdir(parents=True, mode=0o700)
         self.path = layout.agents["ollama"]
         self.path.parent.mkdir(parents=True)
-        self.granite = home / "Granite & local"
-        self.granite.mkdir()
+        self.granite = layout.releases / "kh16-r3"
+        self.granite.mkdir(parents=True, mode=0o700)
         (home / "ollama").write_text("#!/bin/sh\nexit 1\n")
         (home / "ollama").chmod(0o700)
-        self.cache = home / "hub"
-        kh16_fixture.prepare(self)
+        self.cache = home / ".cache/huggingface/hub"
+        granite.prepare(self)
         self.original = plistlib.dumps({
             "Label": "name.tkcs.ollama",
             "ProgramArguments": [str(home / "ollama"), "serve"],
@@ -378,7 +377,7 @@ except Refused as exc:
             path = self.granite / name
             content = path.read_bytes()
             path.write_bytes(content + b"\n")
-            with self.assertRaisesRegex(Refused, "changed KH16"):
+            with self.assertRaisesRegex(Refused, "changed Granite"):
                 self.select("documents", drained=True)
             path.write_bytes(content)
         self.assertFalse(self.host.changes)
@@ -603,6 +602,180 @@ except Refused as exc:
         self.assertEqual(self.report()["observed_mode"], "standby")
         for path in [self.journal.path, self.journal.log]:
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_inactive_granite_damage_isolated_from_coding_and_standby(self):
+        for path, replacement in ((self.granite / "runtime.json", b"{"),
+                                  (self.granite / "lock.json", None),
+                                  (self.snapshot / "model.safetensors", b"truncated")):
+            with self.subTest(path=path):
+                original = path.read_bytes()
+                if replacement is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(replacement)
+                with patch("granite.definition", side_effect=AssertionError("inactive package read")):
+                    self.assertIn("start ollama", self.select("coding", dry_run=True))
+                    self.select("coding")
+                changes = self.host.changes.copy()
+                self.select("coding")
+                for dry_run in (True, False):
+                    with self.assertRaises(Refused):
+                        self.select("documents", drained=True, dry_run=dry_run)
+                with self.assertRaisesRegex(Refused, "--drained"):
+                    self.select("standby")
+                code, out, _ = self.cli("status", "--json")
+                self.assertEqual(code, 0)
+                data = json.loads(out)
+                self.assertTrue(data["controller_healthy"])
+                self.assertTrue(data["active_runtime_healthy"])
+                self.assertTrue(data["runtimes"]["ollama"]["healthy"])
+                self.assertEqual(data["active_mode"], "coding")
+                self.assertEqual(data["granite_packages"]["manifest"]["validation"], "failed")
+                self.assertFalse(data["healthy"])
+                self.assertEqual(self.cli("health")[0], 1)
+                modes = data["mode_availability"]
+                self.assertEqual(modes["coding"], dict(available=True, reason=None, requires_drain=False))
+                self.assertEqual(modes["documents"], dict(available=False, reason="package_unavailable",
+                                                         requires_drain=None))
+                self.assertTrue(modes["standby"]["requires_drain"])
+                self.assertEqual(self.host.changes, changes)
+                self.select("standby", drained=True)
+                idle = self.report()
+                self.assertEqual(idle["active_mode"], "standby")
+                self.assertIsNone(idle["active_runtime_healthy"])
+                self.assertTrue(idle["controller_healthy"])
+                self.assertFalse(idle["healthy"])
+                self.assertFalse(self.host.jobs)
+                path.write_bytes(original)
+
+    def test_running_granite_with_invalid_manifest_can_drain_to_standby(self):
+        self.select("documents")
+        (self.granite / "runtime.json").unlink()
+        report = self.report()
+        self.assertTrue(report["controller_healthy"])
+        self.assertEqual(report["active_mode"], "documents")
+        self.assertFalse(report["active_runtime_healthy"])
+        self.assertTrue(report["mode_availability"]["coding"]["requires_drain"])
+        self.assertTrue(report["mode_availability"]["standby"]["requires_drain"])
+        with self.assertRaisesRegex(Refused, "--drained"):
+            self.select("standby", recover=True)
+        self.select("standby", drained=True)
+        self.assertEqual(self.host.changes[2:], [("bootout", "granite")])
+        self.assertFalse(self.host.jobs)
+
+    def test_explicit_coding_switch_with_missing_granite_lock_requires_release(self):
+        self.host.jobs["granite"] = 51
+        (self.granite / "lock.json").unlink()
+        with self.assertRaisesRegex(Refused, "--drained"):
+            self.select("coding")
+        self.assertFalse(self.host.changes)
+        self.select("coding", drained=True)
+        self.assertEqual(self.host.changes, [("bootout", "granite"), ("bootstrap", "ollama"),
+                                             ("kickstart", "ollama")])
+
+    def test_damaged_package_never_bypasses_service_or_journal_guards(self):
+        (self.granite / "runtime.json").unlink()
+        self.host.jobs["granite"] = 51
+
+        def blocked():
+            report = self.report()
+            self.assertFalse(report["controller_healthy"])
+            for mode, details in report["mode_availability"].items():
+                self.assertEqual(details["reason"], "controller_blocked")
+                self.assertFalse(details["available"])
+                with self.assertRaises(Refused):
+                    self.select(mode, drained=True, recover=True)
+            self.assertFalse(self.host.changes)
+
+        with self.layout.lock():
+            blocked()
+        self.layout.pending.write_bytes(b"interrupted")
+        blocked()
+        self.layout.pending.unlink()
+        for agent in self.layout.agents.values():
+            original = agent.read_bytes()
+            agent.write_bytes(b"edited")
+            blocked()
+            agent.write_bytes(original)
+        self.host.endpoints["granite"] = 98
+        blocked()
+        self.host.endpoints.clear()
+        with patch.object(macos, "listeners", side_effect=Refused("unknown listeners")):
+            blocked()
+        self.host.extra[90] = (1, "renamed child")
+        self.journal.record("standby", "failed", "release unverified", [90])
+        blocked()
+        self.host.extra.clear()
+        self.journal.record("coding")
+        self.assertFalse(self.report()["controller_healthy"])
+        with self.assertRaisesRegex(Refused, "--recover"):
+            self.select("standby", drained=True)
+        self.select("standby", drained=True, recover=True)
+        self.assertEqual(self.host.changes, [("bootout", "granite")])
+
+    def test_damaged_package_does_not_hide_unreleased_child(self):
+        self.host.jobs["granite"] = 51
+        (self.granite / "runtime.json").unlink()
+        self.host.extra[91] = (51, "granite child")
+        change = self.mac.change
+
+        def detach(action, name, deadline):
+            change(action, name, deadline)
+            self.host.extra[91] = (1, "renamed child")
+
+        with patch.object(self.mac, "change", detach), patch.object(ctl, "STOP_TIMEOUT", 0.1):
+            with self.assertRaisesRegex(Refused, "fully stop"):
+                self.select("coding", drained=True)
+        self.assertIn(91, self.report()["release_pids"])
+        with self.assertRaisesRegex(Refused, "PIDs"):
+            self.select("coding", recover=True)
+        self.assertEqual(self.host.changes, [("bootout", "granite")])
+
+    def test_damaged_package_does_not_hide_detachment_during_preflight(self):
+        self.host.jobs["granite"] = 51
+        (self.granite / "runtime.json").unlink()
+        self.host.extra[92] = (51, "child")
+
+        def detach(job):
+            macos.validate_runtime(job)
+            self.host.extra[92] = (1, "renamed child")
+
+        with patch.object(ctl, "validate_runtime", detach), self.assertRaisesRegex(Refused, "detached"):
+            self.select("coding", drained=True)
+        self.assertIn(92, self.report()["release_pids"])
+        with self.assertRaisesRegex(Refused, "PIDs"):
+            self.select("coding", drained=True, recover=True)
+        self.assertFalse(self.host.changes)
+
+    def test_granite_asset_drift_after_registration_prevents_kickstart(self):
+        change = self.mac.change
+
+        def drift(action, name, deadline):
+            change(action, name, deadline)
+            if action == "bootstrap":
+                (self.snapshot / "config.json").unlink()
+
+        with patch.object(self.mac, "change", drift), self.assertRaisesRegex(Refused, "package"):
+            self.select("documents")
+        self.assertEqual(self.host.changes, [("bootstrap", "granite")])
+
+    def test_availability_reports_disabled_or_missing_executable_and_unready_owner(self):
+        self.select("standby")
+        with patch("granite.check_environment", side_effect=AssertionError("imports from status")):
+            self.assertTrue(all(v["available"] for v in self.report()["mode_availability"].values()))
+        self.host.disabled = '"name.tkcs.ollama" => disabled'
+        self.assertEqual(self.report()["mode_availability"]["coding"]["reason"], "start_check_failed")
+        self.host.disabled = ""
+        (self.home / "ollama").chmod(0o600)
+        self.assertFalse(self.report()["mode_availability"]["coding"]["available"])
+        self.select("documents")
+        self.host.timeout = True
+        report = self.report()
+        self.assertTrue(report["controller_healthy"])
+        self.assertFalse(report["active_runtime_healthy"])
+        self.assertEqual(report["mode_availability"]["documents"]["reason"], "runtime_unready")
+        self.assertTrue(report["mode_availability"]["standby"]["requires_drain"])
+        self.assertEqual(report["granite_packages"]["manifest"]["validation"], "static_checks_passed")
 
     def test_strict_cli(self):
         for args in [("mode", "coding;id"), ("mode", "coding", "--dr"),
