@@ -196,8 +196,12 @@ def start(mac, target, timeout):
             raise Refused("another runtime appeared during startup")
         # A fork between launchctl print, ps and lsof can transiently look
         # unmanaged. Wait for positive ownership, never issue a second start.
-        if runtimes[target]["healthy"]:
+        runtime = runtimes[target]
+        if runtime["healthy"]:
             return
+        if target == "granite" and runtime["ownership_verified"]:
+            if runtime["identity_matches"] is False or runtime["configuration_matches"] is False:
+                raise Refused("Granite identity missing or inconsistent during startup")
         time.sleep(0.5)
     raise Refused(f"{target} readiness timeout")
 

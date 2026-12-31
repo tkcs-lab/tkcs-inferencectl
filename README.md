@@ -8,7 +8,7 @@ Manual control of the shared Mac Studio `tkcs-llm-1` (192.168.121.102). A one-sh
 | `documents` | stopped | serving |
 | `standby` | stopped | stopped |
 
-**Deployment is a separate maintenance operation.** This repository originally contained only a README and license. The live Ollama plist, experimental Granite scripts, cache and directory conventions must be checked on the Mac before deployment. Leave R4/R4a undisturbed. No access to either TKCS host is needed to run the automated tests.
+**Deployment is a separate maintenance operation.** Follow the [KH16 staging and preflight procedure](docs/runbook.md#permanent-kh16-layout) before stopping Ollama. The controller checks the reviewed scripts, activated Python environment and existing pinned model snapshot offline. Leave R4/R4a undisturbed. No access to either TKCS host is needed to run the automated tests.
 
 - [Installation, operations, recovery, rollback and restricted SSH contract](docs/runbook.md)
 - [Design, safety boundaries and JSON v1](docs/architecture.md)
@@ -35,4 +35,4 @@ python3 -m unittest -v
 ./tkcs-inferencectl --help
 ```
 
-Tests simulate launchd, native command output and local networking. They use temporary deployment trees, real file locks and a separate competing process. They do not operate production services or demonstrate hardware readiness.
+GitHub Actions runs the suite on Ubuntu and macOS and lints the plist on macOS. Tests use temporary deployment trees, real virtual environment activation and file locks, local package and model fixtures, and simulated launchd and network responses. Hardware acceptance on the Mac Studio remains separate.

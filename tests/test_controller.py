@@ -440,8 +440,8 @@ except Refused as exc:
 
     def test_wrong_revision_cannot_finish_startup(self):
         self.host.granite_health = self.host.granite_health.replace(granite.REVISION, "old")
-        with self.assertRaisesRegex(Refused, "readiness"):
-            self.select("documents", timeout=0.1)
+        with self.assertRaisesRegex(Refused, "identity"):
+            self.select("documents", timeout=10)
         self.assertEqual(self.report()["last_transition_result"], "failed")
         self.assertEqual(self.host.changes, [("bootstrap", "granite"), ("kickstart", "granite")])
 
@@ -614,6 +614,21 @@ except Refused as exc:
 
 
 class Deployment(Fixture):
+    def test_preinstall_check_needs_no_bootout_or_installation(self):
+        self.host.jobs["ollama"] = 41
+        args = ["deploy.py", "check-granite", "--granite-dir", str(self.granite),
+                "--hub-cache", str(self.cache)]
+        with patch.object(deploy, "worker_home", return_value=self.home), patch.object(sys, "argv", args):
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(deploy.main(), 0)
+            (self.snapshot / "processor_config.json").unlink()
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(deploy.main(), 1)
+        self.assertFalse(self.layout.current.exists())
+        self.assertFalse(self.layout.agents["granite"].exists())
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.assertFalse(self.host.changes)
+
     def test_worker_settings_and_log_convention(self):
         logs = self.home / "Library/Logs/tkcs-code"
         logs.mkdir(parents=True, mode=0o700)

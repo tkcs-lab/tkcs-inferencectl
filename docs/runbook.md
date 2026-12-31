@@ -7,9 +7,7 @@
 1. Confirm with the experiment owner that R4/R4a has completed and obtain a maintenance window. Identify the owners of upstream submissions on `tkcs-linux-1` (192.168.121.101). Agree how to pause OpenCode/TLD and Knowledge Hub work and how to verify whole-job completion. Preserve the current launch and rollback procedures.
 2. Check the Mac has a stable, absolute Python 3.9+ interpreter path without spaces and native `launchctl`, `ps`, `lsof`, `curl`, `tail` and `sysctl`. A worker graphical login is required for `gui/<uid>`. Keep that session logged in. Use SSH without a TTY for the steps below. Confirm the local address is 192.168.121.102.
 3. Review the existing plist **locally**, including settings that might be sensitive. Expect label `name.tkcs.ollama`, `/opt/homebrew/bin/ollama serve`, existing binding, model storage, persistent residency settings and absolute stdout/stderr paths. Check the log parent directories are worker-owned and not group/world writable. The supplied Ollama configuration uses `~/Library/Logs/tkcs-code/ollama.out.log` and `ollama.err.log`. Granite uses the same directories with `granite.out.log` and `granite.err.log`. Check the proposed log names and `~/Library/LaunchAgents/name.tkcs.granite.plist` are free before first install. The installer refuses to overwrite an existing Granite agent. Check startup overrides and other jobs (including Homebrew services, login items, other users and manual launchers). Resolve conflicting startup paths separately. Do not start a second Ollama.
-4. Review `~/kh16-r3/mac/start-model.sh`, `serve_granite.py`, their environment, relative files, log policy and actual TKCS software directory conventions. Keep the experiment intact. Choose a reviewed permanent worker-owned directory. Stage identical launcher, adapter and required assets there, preserving executable flags. Reuse the verified MLX-VLM 0.8.6 environment using its stable absolute interpreter path. Do not relocate a virtualenv blindly. If there are hard-coded experimental paths, login-shell dependencies, downloads, detached processes or missing assets, resolve the packaging separately before proceeding.
-5. Confirm the executable launcher has an absolute shebang, runs the adapter in the foreground without shell profiles, and preserves **all** model, precision, generation and image-processing settings. Confirm local-only inference at 192.168.121.102:8095 and the [health response contract](architecture.md#readiness). The launcher must use `ibm-granite/granite-docling-v2-2b` revision `1188de9c73d1944d15bbd03ea8691fffe9d1ac09`, respect the offline environment and have no cloud fallback. Check these against the actual scripts and baseline recognition fixtures. The deployment script cannot infer these facts from filenames.
-6. Locate the **existing** Hugging Face hub cache, often `$HOME/.cache/huggingface/hub`. Verify the complete, readable `models--ibm-granite--granite-docling-v2-2b/snapshots/<revision>/` tree, including symlink targets and all required shards. Installation checks for config and safetensors markers only. The agent sets `HF_HUB_CACHE`, `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`. No copy of the model or network fetch is needed. If the actual layout differs, stop and review the integration.
+4. Review the existing KH16 environment and activation script locally. Preserve the experiment and the reviewed recognition settings. Check the [permanent layout](#permanent-kh16-layout) and run the offline preflight before stopping any service.
 
 Read-only checks on the Mac (the launchctl output may contain environment settings).
 
@@ -27,6 +25,48 @@ launchctl print "$domain/name.tkcs.granite"
 ```
 
 A missing service is normal for an unloaded label. A missing domain or permission failure needs investigation.
+
+## Permanent KH16 layout
+
+Stage three small files under the worker's Application Support directory. Keep the existing environment at its original absolute path and link the **directory** as `.venv`. The unmodified launcher sources its activation script. An activated environment can contain absolute references to its original installation. Copying that directory or just pointing `PATH` at another Python can silently select a different interpreter.
+
+For first-time staging in an approved window, run from the controller checkout. This example refuses an existing staging directory. If already staged, skip creation and recheck it. Keep the original environment available as long as the link is used.
+
+```sh
+kh16="$HOME/kh16-r3/mac"
+runtime="$HOME/Library/Application Support/TKCS/granite"
+hub="$HOME/.cache/huggingface/hub"
+(
+  set -eu
+  umask 077
+  mkdir -p "$HOME/Library/Application Support/TKCS"
+  mkdir "$runtime"
+  install -m 700 "$kh16/start-model.sh" "$runtime/start-model.sh"
+  install -m 600 "$kh16/serve_granite.py" "$kh16/model.json" "$runtime/"
+  ln -s "$kh16/.venv" "$runtime/.venv"
+)
+```
+
+For independence from the experiment directory, provision a fresh environment **at its final location** from the reviewed KH16 interpreter and complete dependency lock or approved offline wheels. Point `.venv` there or create it directly in the new runtime directory. Preserve all transitive dependencies. The six checked versions are MLX 0.33.0, MLX-VLM 0.8.6, Transformers 5.27.1, Hugging Face Hub 2.8.0, Pillow 13.0.0 and safetensors 0.8.0. These pins alone are insufficient to recreate the environment. The controller does no package provisioning.
+
+The supplied `model.json` must continue to point to the existing snapshot. No model files move into the application directory.
+
+```json
+{
+  "repo": "ibm-granite/granite-docling-v2-2b",
+  "path": "/Users/worker/.cache/huggingface/hub/models--ibm-granite--granite-docling-v2-2b/snapshots/1188de9c73d1944d15bbd03ea8691fffe9d1ac09",
+  "revision": "1188de9c73d1944d15bbd03ea8691fffe9d1ac09",
+  "mlx_vlm": "0.8.6"
+}
+```
+
+Before bootout, run the deployment-only check below. It reads the Ollama plist for configuration and log paths. It performs the [offline checks](architecture.md#kh16-preflight) in the proposed agent environment without registering jobs, starting services, loading weights or generating a page. Use only a trusted, reviewed virtual environment. Check the exit code before proceeding.
+
+```sh
+python3 deploy.py check-granite --granite-dir "$runtime" --hub-cache "$hub"
+```
+
+If it fails, leave the current runtime alone. Compare the scripts byte-for-byte, check `.venv/bin/activate`, its absolute environment path, installed package versions, metadata and local Hub symlinks. Resolve missing assets through the existing KH16 provisioning process. Do not edit the adapter, point to another revision or relax offline settings to make the check pass.
 
 ## Install in the approved offline window
 
@@ -72,12 +112,15 @@ Run individual commands as needed. Define `ctl` as above on each new session. Ex
 
 For each disruptive action, prevent new submissions, verify with the operator that all agent steps, tool calls, page requests and pending retries have completed, and only then acknowledge with `--drained`. A quiet socket, unloaded model or gap between pages is insufficient. Verify `health` and status before reopening the selected workload. Never automatically set this flag or schedule mode changes.
 
-Re-selecting a healthy mode keeps its PID. To deliberately restart it, drain, select standby, verify release, then select the desired mode. Selecting an unhealthy managed runtime again with `--drained` attempts a stop followed by a fresh start.
+Re-selecting a healthy mode keeps its PID. Re-selecting an active but unready mode fails without restarting it, even with `--drained`. For a deliberate restart, drain, explicitly select standby, verify release, then select the desired mode. When starting a dormant job, expect the controller to boot out the old registration and bootstrap the checked plist before kickstart.
 
 The private `current/transitions.jsonl` contains time, mode, event and sanitized failure text. It excludes requests and command output. Runtime logs can contain sensitive data from the existing applications. Keep them local, restrict access and include them in the site's log retention plan. Retain the controller directory at 0700, lock, state, audit and Granite log files at 0600. Use the installer-generated absolute Python entry point for SSH.
 
 ## Failure and interruption
 
+- **Granite health unavailable.** A page can occupy the adapter's single HTTP thread. Check `active_mode`, `ownership_verified` and the listener before interpreting readiness. Wait and sample again. Do not use this signal as an instruction to switch, restart or declare drain. Verify full conversion completion with the owner before any stop.
+- **Identity mismatch.** Keep traffic paused. Compare the configured and observed fields in `status --json`, the four fields in `model.json` and the actual Hub directory. The supplied adapter reports its configured identity. This does not certify the weights. If already running, follow the drain and standby procedure before correcting the deployment.
+- **Registration refresh failed.** Check the GUI domain, label, plist path, permissions and disabled overrides. Inspect both runtimes before retrying. Never kickstart a stale job by hand.
 - **Lock busy.** Wait for the invocation to finish and inspect status. Do not unlink the lock.
 - **Connection lost.** Reconnect and inspect. launchd jobs persist across SSH disconnect. A lost CLI may leave a transition interrupted. With the writer gone, inspect PIDs, ownership, ports and logs. Review `"$ctl" mode standby --dry-run`. If safe, explicitly reconcile with `"$ctl" mode standby --recover`, adding `--drained` only after verified drain if an active runtime must stop. Recovery also supports either active selection. It cannot bypass other safeguards.
 - **Stop failed or old PIDs remain.** Do not start anything. Wait and inspect the captured PIDs, their parents and listeners. An orphan or PID reuse can block progress. Resolve through the owning operator. Do not kill unrelated processes or clear the journal to force a switch.
@@ -93,10 +136,10 @@ The private `current/transitions.jsonl` contains time, mode, event and sanitized
 
 ## Future OliveTin / SSH contract
 
-Use a dedicated restricted key from `192.168.121.101` to `worker@192.168.121.102`, pinned host key, batch mode, no TTY, forwarding, user RC or shell access. A forced-command dispatcher must compare the **entire** `SSH_ORIGINAL_COMMAND` to literal allowed strings, then exec the installed absolute path with a fixed argv array. Reject everything else. Never run user text via a shell, eval or interpolated script. Do not expose deployment, recovery, logs, arbitrary options or credentials.
+Use a dedicated restricted key from `192.168.121.101` to `worker@192.168.121.102`, pinned host key, batch mode, no TTY, forwarding, user RC or shell access. A forced-command dispatcher must compare the **entire** `SSH_ORIGINAL_COMMAND` to literal allowed strings, then exec the installed absolute path with a fixed argv array. Reject everything else. Never run user text via a shell, eval or interpolated script. Keep deployment operations, including `check-granite`, local to the administrator. Do not expose recovery, logs, arbitrary options or credentials.
 
 - Read-only allowlist includes `status --json` and `health`. Allow a separate literal `mode <selection> --dry-run` for each of the three known selections.
 - Give administrators separate confirmed actions for each literal mode. Offer a start without acknowledgement from standby. Offer the corresponding `--drained` variant only after an explicit human confirmation on that invocation. Do not automatically retry, switch on failures or infer drain from telemetry.
-- Exit 0 means the command completed. For status, evaluate the JSON health flag even on exit 0. Exit 1 indicates refusal, failure or negative health. Exit 2 indicates invalid arguments. Capture stderr separately. Allow enough time for preflight, 60-second shutdown and the selected startup budget. On transport errors reconnect and query status first.
+- Exit 0 means the command completed. For status, evaluate the JSON health flag even on exit 0. Exit 1 indicates refusal, failure or negative health. Exit 2 indicates invalid arguments. Capture stderr separately. Allow time for observation, offline preflight (including up to 30 seconds for activation and imports), 60-second shutdown and the selected startup budget. On transport errors reconnect and query status first.
 
 No SSH policy, firewall, Bifrost, OliveTin or upstream service changes are installed here.

@@ -165,13 +165,20 @@ def uninstall(mac):
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     commands = parser.add_subparsers(dest="action", required=True)
-    add = commands.add_parser("install", allow_abbrev=False)
-    add.add_argument("--granite-dir", type=Path, required=True)
-    add.add_argument("--hub-cache", type=Path, required=True)
+    for action in ("install", "check-granite"):
+        add = commands.add_parser(action, allow_abbrev=False)
+        add.add_argument("--granite-dir", type=Path, required=True)
+        add.add_argument("--hub-cache", type=Path, required=True)
     commands.add_parser("uninstall")
     args = parser.parse_args()
     try:
         layout = Layout(worker_home())
+        if args.action == "check-granite":
+            data, _ = read_original(layout.agents["ollama"])
+            job = render_granite(layout.home, managed_ollama(data), args.granite_dir, args.hub_cache)
+            validate_runtime(job)
+            print("Granite offline preflight passed")
+            return 0
         if args.action == "uninstall" and not layout.root.exists():
             return 0
         layout.root.mkdir(mode=0o700, parents=True, exist_ok=True)
