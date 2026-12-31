@@ -6,7 +6,19 @@ import sys
 import venv
 from unittest.mock import patch
 
-import granite
+import platform
+import deploy
+import runtime_manifest as rm
+
+
+TEMPLATE = deploy.SOURCE / "manifests/kh16-r3.json"
+CONFIG = rm.read_json(TEMPLATE)
+MODEL = CONFIG["repo"]
+REVISION = CONFIG["revision"]
+PACKAGES = CONFIG["required"]
+MLX_VLM = PACKAGES["mlx-vlm"]
+SCRIPTS = CONFIG["scripts"]
+ASSET_BYTES = {k: v["bytes"] for k, v in CONFIG["assets"].items()}
 
 
 LAUNCHER = b'''#!/usr/bin/env bash
@@ -27,30 +39,29 @@ def prepare(case):
     adapter = directory / "serve_granite.py"
     adapter.write_text("raise RuntimeError('adapter executed')\n")
     for mapping, overrides in [
-        (granite.SCRIPTS, {adapter.name: hashlib.sha256(adapter.read_bytes()).hexdigest()}),
-        (granite.ASSET_BYTES, {"model.safetensors": 32, "tokenizer.json": 64}),
+        (SCRIPTS, {adapter.name: hashlib.sha256(adapter.read_bytes()).hexdigest()}),
+        (ASSET_BYTES, {"model.safetensors": 32, "tokenizer.json": 64}),
     ]:
         mock = patch.dict(mapping, overrides)
         mock.start()
         case.addCleanup(mock.stop)
 
     case.snapshot = (case.cache / "models--ibm-granite--granite-docling-v2-2b"
-                     / "snapshots" / granite.REVISION)
+                     / "snapshots" / REVISION)
     case.snapshot.mkdir(parents=True)
-    for name, size in granite.ASSET_BYTES.items():
+    for name, size in ASSET_BYTES.items():
         data = b'{"test":1}' if name.endswith(".json") else b"fixture"
         (case.snapshot / name).write_bytes(data.ljust(size))
-    case.info = dict(repo=granite.MODEL, revision=granite.REVISION,
-                     path=str(case.snapshot), mlx_vlm=granite.MLX_VLM)
+    case.info = dict(repo=MODEL, revision=REVISION,
+                     path=str(case.snapshot), mlx_vlm=MLX_VLM)
     (directory / "model.json").write_text(json.dumps(case.info))
 
-    # Real activation through a stable symlink, with local stub packages and metadata.
-    case.venv = case.home / "original KH16" / ".venv"
+    # Real activation at the permanent path with local stub packages.
+    case.venv = directory / ".venv"
     venv.EnvBuilder(symlinks=True, with_pip=False).create(case.venv)
-    (directory / ".venv").symlink_to(case.venv, target_is_directory=True)
     case.site = case.venv / "lib" / ("python%d.%d" % sys.version_info[:2]) / "site-packages"
     case.site.mkdir(parents=True, exist_ok=True)
-    for package, version in granite.PACKAGES.items():
+    for package, version in PACKAGES.items():
         dist = case.site / (package.replace("-", "_") + "-" + version + ".dist-info")
         dist.mkdir()
         (dist / "METADATA").write_text(f"Name: {package}\nVersion: {version}\n")
@@ -63,3 +74,21 @@ def prepare(case):
         "import os\nassert os.environ['HF_HUB_OFFLINE'] == os.environ['TRANSFORMERS_OFFLINE'] == '1'\n"
         "def load(*args): raise RuntimeError('load attempted')\ngenerate = load\n")
     (case.site / "mlx_vlm/prompt_utils.py").write_text("apply_chat_template = None\n")
+    mock = patch.object(rm, "host", return_value="darwin-arm64")
+    mock.start()
+    case.addCleanup(mock.stop)
+    wheels = {k: dict(version=v, file=k.replace("-", "_") + "-" + v + "-py3-none-any.whl",
+                      sha256="0" * 64) for k, v in PACKAGES.items()}
+    (directory / "lock.json").write_text(json.dumps(dict(schema_version=1, wheels=wheels)))
+    m = dict(CONFIG, python=platform.python_version(), lock_sha256=rm.sha(directory / "lock.json"),
+             model_json_sha256=rm.sha(directory / "model.json"),
+             assets={k: dict(bytes=v) for k, v in ASSET_BYTES.items()})
+    approve(directory, m)
+
+
+def approve(directory, m):
+    path = directory / "runtime.json"
+    path.write_text(json.dumps(m))
+    deploy.write_file(directory / "staging.sha256", rm.sha(path).encode())
+    deploy.write_file(directory / "approved.json",
+                      json.dumps(deploy.receipt_data(directory, rm.sha(path))).encode())

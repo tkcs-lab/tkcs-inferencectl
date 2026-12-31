@@ -1,86 +1,92 @@
-"""Offline checks for the reviewed KH16 launcher and single-threaded adapter."""
+"""Granite adapter checks. Never import the adapter or load the model here."""
 
-import hashlib
 import json
 import os
+import platform
+import sys
 from pathlib import Path
+import stat
 import subprocess
 
-MODEL = "ibm-granite/granite-docling-v2-2b"
-REVISION = "1188de9c73d1944d15bbd03ea8691fffe9d1ac09"
-MLX_VLM = "0.8.6"
-PACKAGES = {"mlx": "0.33.0", "mlx-vlm": MLX_VLM, "transformers": "5.27.1",
-            "huggingface-hub": "2.8.0", "pillow": "13.0.0", "safetensors": "0.8.0"}
-
-# These are the reviewed scripts, not the model weights. The adapter hard-codes
-# MODEL and loads info['path'] at module scope, so never import it for preflight.
-SCRIPTS = {
-    "start-model.sh": "6e4b95affe41f676aae12955712f69f1055c4f3075ab5f53c08e1ae1a6eb7bf7",
-    "serve_granite.py": "258c36f6ba4bc1c554c65a499684aa2e9f70f35678b8d1bd27f8a3b4da5bc886",
-}
-ASSET_BYTES = {
-    "chat_template.jinja": 588, "config.json": 1798, "generation_config.json": 236,
-    "model.safetensors": 5367138000, "model.sig": 8437, "processor_config.json": 789,
-    "tokenizer.json": 13385514, "tokenizer_config.json": 118519,
-}
+from runtime_manifest import Invalid, load, read_json, regular, release, require, sha
 
 
-class Invalid(Exception):
-    """Fixed diagnostic safe for the transition journal."""
+def releases(home):
+    return home / "Library/Application Support/TKCS/granite/releases"
 
 
-def unique_fields(pairs):
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("duplicate JSON field")
-    return result
+def hub(home):
+    return home / ".cache/huggingface/hub"
 
 
-def configured_snapshot(job):
-    """Check the path actually read by the adapter against the declared Hub cache."""
+def trusted(home, path):
+    """No redirection below the account home. Check every ancestor before writing."""
+    for part in path.relative_to(home).parts:
+        require(part != "..", "unsafe Granite path")
+        home = home / part
+        info = home.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+                and not info.st_mode & 0o022, "unsafe Granite directory")
+
+
+def definition(job):
+    try:
+        env = job["EnvironmentVariables"]
+        home = Path(env["HOME"])
+        directory = Path(job["WorkingDirectory"])
+        require(home.is_absolute() and directory == releases(home) / release(directory.name)
+                and env["HF_HUB_CACHE"] == str(hub(home))
+                and job["ProgramArguments"] == [str(directory / "start-model.sh")]
+                and env.get("HF_HUB_OFFLINE") == env.get("TRANSFORMERS_OFFLINE") == "1",
+                "unexpected Granite launcher or offline configuration")
+        trusted(home, directory)
+        require(not directory.stat().st_mode & 0o077, "expected private Granite directory")
+        m, pins = load(directory, env["TKCS_RUNTIME_SHA256"])
+        require(m["release"] == directory.name, "Granite release mismatch")
+        return m, pins
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+        raise Invalid("unavailable Granite runtime package") from exc
+
+
+def configured_snapshot(job, m):
     directory = Path(job["WorkingDirectory"])
     env = job["EnvironmentVariables"]
     cache = Path(env["HF_HUB_CACHE"])
-    if (not directory.is_absolute() or not cache.is_absolute()
-            or job["ProgramArguments"] != [str(directory / "start-model.sh")]
-            or env.get("HF_HUB_OFFLINE") != "1" or env.get("TRANSFORMERS_OFFLINE") != "1"):
-        raise Invalid("unexpected Granite launcher or offline configuration")
     try:
-        for name, digest in SCRIPTS.items():
-            path = directory / name
-            if (not path.is_file() or path.stat().st_size > 65536
-                    or hashlib.sha256(path.read_bytes()).hexdigest() != digest):
-                raise Invalid(f"missing or changed KH16 {name}")
-        metadata = directory / "model.json"
-        if not metadata.is_file() or metadata.stat().st_size > 65536:
-            raise Invalid("missing or invalid Granite model.json")
-        info = json.loads(metadata.read_bytes(), object_pairs_hook=unique_fields)
-        if (not isinstance(info, dict) or info.get("repo") != MODEL
-                or info.get("revision") != REVISION or info.get("mlx_vlm") != MLX_VLM
-                or any(info.get(k, MODEL) != MODEL for k in ("model", "model_id", "repo_id"))
-                or info.get("model_revision", REVISION) != REVISION):
+        allowed = {".venv", "runtime.json", "lock.json", "model.json", "approved.json",
+                   "staging.sha256", "__pycache__", *m["scripts"]}
+        require(all(p.name in allowed for p in directory.iterdir()),
+                "unexpected file in Granite runtime directory")
+        for name, digest in m["scripts"].items():
+            if sha(regular(directory / name, 65536)) != digest:
+                raise Invalid(f"missing or changed Granite {name}")
+        info = read_json(directory / "model.json", m["model_json_sha256"])
+        model, revision, mlx = identity(m)
+        if (info.get("repo") != model or info.get("revision") != revision
+                or info.get("mlx_vlm") != mlx or not aliases_match(info, model, revision, mlx)):
             raise Invalid("unexpected Granite model.json identity")
-        snapshot = cache / ("models--" + MODEL.replace("/", "--")) / "snapshots" / REVISION
-        # The Hub normally symlinks individual files to blobs. Do not follow a
-        # redirected snapshot directory into a different repository or revision.
+        snapshot = cache / ("models--" + model.replace("/", "--")) / "snapshots" / revision
         if (info.get("path") != str(snapshot) or not snapshot.is_dir()
-                or snapshot.resolve(strict=True) != cache.resolve(strict=True) / snapshot.relative_to(cache)):
+                or snapshot.resolve(strict=True) != Path(env["HOME"]).resolve() /
+                snapshot.relative_to(env["HOME"])):
             raise Invalid("Granite model.json path does not match pinned cache snapshot")
         return snapshot
     except (OSError, ValueError, RuntimeError) as exc:
-        raise Invalid("unreadable KH16 scripts, model.json or cache snapshot") from exc
+        raise Invalid("unreadable Granite scripts, model.json or cache snapshot") from exc
 
 
-def check_assets(snapshot):
+def check_assets(snapshot, assets):
     try:
         if set(snapshot.glob("*.safetensors")) != {snapshot / "model.safetensors"}:
             raise Invalid("unexpected weight inventory in Granite cache")
-        for name, size in ASSET_BYTES.items():
+        for name, spec in assets.items():
             path = snapshot / name
-            if not path.is_file() or path.stat().st_size != size:
+            if not path.is_file() or path.stat().st_size != spec["bytes"]:
                 raise Invalid(f"missing or incomplete Granite cache asset {name}")
             if path.is_symlink() and path.resolve(strict=True).parent != snapshot.parent.parent.resolve() / "blobs":
                 raise Invalid(f"unexpected Granite cache link for {name}")
+            if "sha256" in spec and sha(path) != spec["sha256"]:
+                raise Invalid(f"modified Granite cache asset {name}")
             with path.open("rb") as stream:
                 if name.endswith(".json"):
                     data = json.load(stream)
@@ -92,74 +98,125 @@ def check_assets(snapshot):
         raise Invalid("unreadable or invalid Granite cache asset") from exc
 
 
-# Reproduce the launcher's activation and interpreter selection in a child
-# with the LaunchAgent environment. Never source start-model.sh or run the server.
 CHECK_ENV = """
-import json, sys
-from importlib.metadata import version
+import json, sys, platform
+from importlib.metadata import distributions
 from pathlib import Path
+import re
 
 venv = Path('.venv').resolve(strict=True)
 if Path(sys.prefix).resolve() != venv or sys.prefix == sys.base_prefix:
     sys.exit(1)
-packages = json.loads(sys.argv[1])
-if any(version(pkg) != expected for pkg, expected in packages.items()):
+packages, python, host = json.loads(sys.argv[1])
+if (platform.python_version() != python or sys.implementation.name != 'cpython'
+        or sys.platform + '-' + platform.machine() != host):
+    sys.exit(1)
+for dist in distributions():
+    name = re.sub(r'[-_.]+', '-', dist.metadata['Name']).lower()
+    if packages.pop(name) != dist.version or not Path(dist.locate_file('')).resolve().is_relative_to(venv):
+        sys.exit(1)
+if packages:
     sys.exit(1)
 import mlx.core, transformers, huggingface_hub, safetensors
 from PIL import Image
 from mlx_vlm import generate, load
 from mlx_vlm.prompt_utils import apply_chat_template
-print('kh16-imports-ok')
+print('granite-imports-ok')
 """
 
 
-def check_environment(job):
+def environment_pins(directory):
+    venv = directory / ".venv"
+    trusted(directory, venv / "bin")
+    return dict(TKCS_ACTIVATE_SHA256=sha(regular(venv / "bin/activate", 65536)),
+                TKCS_VENV_SHA256=sha(regular(venv / "pyvenv.cfg", 65536)),
+                TKCS_PYTHON=str((venv / "bin/python").resolve(strict=True)))
+
+
+def check_environment(job, m, pins):
     directory = Path(job["WorkingDirectory"])
+    env = job["EnvironmentVariables"]
     try:
-        for name in ("pyvenv.cfg", "bin/activate", "bin/python"):
-            path = directory / ".venv" / name
-            if not path.is_file() or not path.stat().st_size or not os.access(path, os.R_OK):
-                raise Invalid(f"missing Granite .venv/{name}")
+        require(environment_pins(directory).items() <= env.items(),
+                "changed Granite .venv activation or interpreter")
         if not os.access(directory / ".venv/bin/python", os.X_OK):
             raise Invalid("Granite virtual environment Python is not executable")
         command = ('set -euo pipefail; source .venv/bin/activate; '
                    'export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1; exec python -B -c "$1" "$2"')
+        host = sys.platform + "-" + platform.machine()
         result = subprocess.run(
             ["/usr/bin/env", "bash", "--noprofile", "--norc", "-c", command,
-             "kh16-preflight", CHECK_ENV, json.dumps(PACKAGES)],
-            cwd=directory, env=job["EnvironmentVariables"], stdin=subprocess.DEVNULL,
+             "granite-preflight", CHECK_ENV, json.dumps([pins, m["python"], host])],
+            cwd=directory, env=env, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
-        if result.returncode or not result.stdout.endswith(b"kh16-imports-ok\n"):
+        if result.returncode or not result.stdout.endswith(b"granite-imports-ok\n"):
             raise Invalid("check Granite .venv activation, package versions and imports")
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
         raise Invalid("Granite Python environment unavailable or timed out") from exc
 
 
 def preflight(job):
-    check_assets(configured_snapshot(job))
-    check_environment(job)
+    m, pins = definition(job)
+    check_assets(configured_snapshot(job, m), m["assets"])
+    check_environment(job, m, pins)
 
 
-def identity_fields():
-    return dict(configured_model=MODEL, configured_revision=REVISION, configured_mlx_vlm=MLX_VLM,
+def identity(m):
+    return m["repo"], m["revision"], m["required"]["mlx-vlm"]
+
+
+def aliases_match(data, model, revision, mlx):
+    return (all(data.get(k, model) == model for k in ("model_id", "repo", "repo_id"))
+            and data.get("model_revision", revision) == revision
+            and data.get("mlx_vlm_version", mlx) == mlx)
+
+
+def identity_fields(m):
+    model, revision, mlx = identity(m) if m else (None, None, None)
+    return dict(configured_model=model, configured_revision=revision, configured_mlx_vlm=mlx,
                 observed_model=None, observed_revision=None, observed_mlx_vlm=None,
                 identity_matches=None, configuration_matches=None)
 
 
-def health(data):
-    """Accept only the KH16 response contract. Never fill in missing observations."""
+def health(data, m):
+    """Never fill in missing observations."""
     if not isinstance(data, dict):
         return "unhealthy", {"identity_matches": False}
     observed = {}
     for key in ("model", "revision", "mlx_vlm"):
         value = data.get(key)
         observed["observed_" + key] = value if isinstance(value, str) and len(value) <= 128 else None
-    matches = (observed["observed_model"] == MODEL and observed["observed_revision"] == REVISION
-               and observed["observed_mlx_vlm"] == MLX_VLM
-               and all(data.get(k, MODEL) == MODEL for k in ("model_id", "repo", "repo_id"))
-               and data.get("model_revision", REVISION) == REVISION
-               and data.get("mlx_vlm_version", MLX_VLM) == MLX_VLM)
+    matches = bool(m and tuple(observed.values()) == identity(m) and aliases_match(data, *identity(m)))
     observed["identity_matches"] = matches
     ready = (matches and data.get("status") == "ok" and not data.get("error")
              and all(data.get(key, True) is True for key in ("ready", "ok", "healthy")))
     return ("ready" if ready else "unhealthy"), observed
+
+
+def inspect(job):
+    """Read-only status. Do not execute package code or import MLX on a busy GPU."""
+    from importlib.metadata import distributions
+    import re
+
+    result = dict(validation="failed", dependencies="unchecked", assets="unchecked")
+    try:
+        m, pins = definition(job)
+        directory = Path(job["WorkingDirectory"])
+        env = job["EnvironmentVariables"]
+        result.update(runtime=m["runtime"], release=m["release"], schema_version=m["schema_version"],
+                      sha256=env["TKCS_RUNTIME_SHA256"], lock_sha256=m["lock_sha256"],
+                      python=m["python"], assets="failed")
+        check_assets(configured_snapshot(job, m), m["assets"])
+        result.update(assets="inventory_checked", dependencies="failed",
+                      hashed_assets=sorted(k for k, v in m["assets"].items() if "sha256" in v))
+        require(environment_pins(directory).items() <= env.items())
+        python = "python" + m["python"].rsplit(".", 1)[0]
+        site = directory / ".venv/lib" / python / "site-packages"
+        for dist in distributions(path=[str(site)]):
+            name = re.sub(r"[-_.]+", "-", dist.metadata["Name"]).lower()
+            require(pins.pop(name) == dist.version)
+        require(not pins)
+        result.update(validation="static_checks_passed", dependencies="versions_checked")
+    except (Invalid, OSError, TypeError, KeyError, ValueError, RuntimeError):
+        pass
+    return result

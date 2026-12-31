@@ -14,7 +14,7 @@ from unittest.mock import patch, MagicMock
 
 import controller as ctl
 import deploy
-import granite
+from tests import kh16_fixture as granite
 from tests import kh16_fixture
 import macos
 from macos import Layout, Mac, Refused
@@ -140,11 +140,11 @@ class Fixture(unittest.TestCase):
         layout.root.mkdir(parents=True, mode=0o700)
         self.path = layout.agents["ollama"]
         self.path.parent.mkdir(parents=True)
-        self.granite = home / "Granite & local"
-        self.granite.mkdir()
+        self.granite = layout.releases / "kh16-r3"
+        self.granite.mkdir(parents=True, mode=0o700)
         (home / "ollama").write_text("#!/bin/sh\nexit 1\n")
         (home / "ollama").chmod(0o700)
-        self.cache = home / "hub"
+        self.cache = home / ".cache/huggingface/hub"
         kh16_fixture.prepare(self)
         self.original = plistlib.dumps({
             "Label": "name.tkcs.ollama",
@@ -378,7 +378,7 @@ except Refused as exc:
             path = self.granite / name
             content = path.read_bytes()
             path.write_bytes(content + b"\n")
-            with self.assertRaisesRegex(Refused, "changed KH16"):
+            with self.assertRaisesRegex(Refused, "changed Granite"):
                 self.select("documents", drained=True)
             path.write_bytes(content)
         self.assertFalse(self.host.changes)

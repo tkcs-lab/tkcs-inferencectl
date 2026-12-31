@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "runtime": "granite",
+  "release": "kh16-r3",
+  "platform": "darwin-arm64",
+  "implementation": "cpython",
+  "python": null,
+  "lock_sha256": null,
+  "required": {
+    "mlx": "0.33.0",
+    "mlx-vlm": "0.8.6",
+    "transformers": "5.27.1",
+    "huggingface-hub": "2.8.0",
+    "pillow": "13.0.0",
+    "safetensors": "0.8.0"
+  },
+  "scripts": {
+    "start-model.sh": "6e4b95affe41f676aae12955712f69f1055c4f3075ab5f53c08e1ae1a6eb7bf7",
+    "serve_granite.py": "258c36f6ba4bc1c554c65a499684aa2e9f70f35678b8d1bd27f8a3b4da5bc886"
+  },
+  "model_json_sha256": null,
+  "repo": "ibm-granite/granite-docling-v2-2b",
+  "revision": "1188de9c73d1944d15bbd03ea8691fffe9d1ac09",
+  "assets": {
+    "chat_template.jinja": {
+      "bytes": 588
+    },
+    "config.json": {
+      "bytes": 1798
+    },
+    "generation_config.json": {
+      "bytes": 236
+    },
+    "model.safetensors": {
+      "bytes": 5367138000
+    },
+    "model.sig": {
+      "bytes": 8437
+    },
+    "processor_config.json": {
+      "bytes": 789
+    },
+    "tokenizer.json": {
+      "bytes": 13385514
+    },
+    "tokenizer_config.json": {
+      "bytes": 118519
+    }
+  },
+  "cache": "worker-hf-hub-v1",
+  "health": "granite-healthz-v1",
+  "parameters": "adapter-defined-v1",
+  "ownership": "exclusive-gpu"
+}

@@ -27,3 +27,11 @@
 ## Rollback rehearsal
 
 - [ ] From verified offline state uninstall twice. Confirm exact original Ollama plist bytes and POSIX mode, retired Granite agent, intact experiment, model cache and retained logs. Re-establish the intended service using the runbook. Verify the selected client path and reopen only the appropriate workload.
+
+## Permanent packaging and upgrade rehearsal
+
+- [ ] Record the owner's collected exact Python/build and full package inventory. Review wheel origin, lock and manifest pins, launcher and adapter hashes, offline flags and parameter equivalence. Verify the transferred bundle independently. Stop on any unknown locally patched dependency.
+- [ ] With outbound network blocked, stage into the final worker-owned path and check before stopping any service. Confirm pip check and exact inventory, release-local activation and interpreter prefix, independent permanent base executable, no absolute experiment references or linked venv, and unchanged Ollama PID. Compare snapshot path, blob targets and disk usage. No duplicated weights. Do not remove or rename the live experiment to test this.
+- [ ] Record static validation, dependency and asset status, selected release and configured identity. Check hashes against independent evidence where available. Record absent weight attestation explicitly. Perform the recognition, health, exclusivity, drain, recovery and SSH checks above with the permanent package.
+- [ ] Stage a second approved test release while serving. Check CLI status, unchanged PID and no new service. Use isolated fixtures for bad pins, failed imports, incomplete installs and both activation interruption windows. Check refusal and explicit recovery.
+- [ ] Pause, drain, reach verified standby and unload dormant registrations. Activate and check the new manifest and previous pointer, unchanged Ollama bytes and logs, no automatic start and successful explicit documents acceptance. Repeat for explicit rollback. Recheck old identity and reference output. Verify cleanup of an unprotected retired test release preserves both protected packages and shared assets. Retain private audit evidence.

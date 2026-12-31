@@ -7,6 +7,9 @@ import os
 import sys
 import time
 
+import granite
+import runtime_manifest as rm
+
 from macos import (Layout, Mac, PORTS, Refused, check_private, memory, output,
                    validate_runtime, worker_home, write_file)
 
@@ -45,9 +48,18 @@ def discover(mac, deadline=None):
     return runtimes, pids
 
 
+def no_pending(layout):
+    if os.path.lexists(layout.pending):
+        raise Refused("activation interrupted; use deploy.py recover-activation")
+
+
 def validate_agents(layout):
-    for name in PORTS:
-        layout.plist(name)
+    no_pending(layout)
+    try:
+        granite.definition(layout.plist("granite"))
+    except granite.Invalid as exc:
+        raise Refused(str(exc)) from None
+    layout.plist("ollama")
 
 
 class Journal:
@@ -103,6 +115,36 @@ def orphaned(state, runtimes, pids):
     return pending
 
 
+def package_status(layout, errors):
+    result = dict(selected=None, rollback=None, staged=[], incomplete=[],
+                  activation_pending=os.path.lexists(layout.pending))
+    if result["activation_pending"]:
+        errors.append("Granite activation pending")
+    try:
+        record = layout.installation()
+        result.update(selected=rm.release(record["selected"]),
+                      rollback=(record["previous"] or {}).get("release"))
+        result["manifest"] = granite.inspect(layout.plist("granite"))
+        if result["manifest"]["validation"] == "failed":
+            errors.append("Granite static validation failed")
+        for path in sorted(layout.releases.iterdir()):
+            if path.name in (result["selected"], result["rollback"]):
+                continue
+            try:
+                rm.release(path.name)
+                granite.trusted(layout.home, path)
+                check_private(path / "approved.json")
+                receipt = rm.read_json(path / "approved.json")
+                manifest, _ = rm.load(path, receipt.get("sha256"))
+                rm.require(manifest["release"] == path.name)
+                result["staged"].append(path.name)
+            except (OSError, rm.Invalid, Refused):
+                result["incomplete"].append(path.name)
+    except (KeyError, OSError, rm.Invalid, Refused, TypeError):
+        errors.append("cannot inspect Granite package selection")
+    return result
+
+
 def status(mac):
     layout = mac.layout
     with layout.lock(shared=True) as locked:
@@ -140,7 +182,8 @@ def status(mac):
                 errors.append("active runtime is not ready or ownership is unverified")
         if actual != state["requested_mode"]:
             errors.append("observed mode differs from requested mode")
-        return dict(schema_version=1, **state, observed_mode=actual, active_mode=owner, busy=not locked,
+        packages = package_status(layout, errors)
+        return dict(schema_version=1, controller_version="18.2b", granite_packages=packages, **state, observed_mode=actual, active_mode=owner, busy=not locked,
                     runtimes=runtimes, memory=memory(), errors=errors,
                     healthy=not errors and state["last_transition_result"] == "success")
 
@@ -183,12 +226,12 @@ def start(mac, target, timeout):
     if runtimes[target]["launchd_state"] == "not running":
         mac.change("bootout", target, deadline)
         wait_for_stop(mac, target, set(), deadline)
-    mac.layout.plist(target)
+    validate_agents(mac.layout)
     mac.change("bootstrap", target, deadline)
     runtimes, _ = discover(mac, deadline)
     if observed(runtimes) != "standby" or runtimes[target]["launchd_state"] != "not running":
         raise Refused("unexpected state before kickstart")
-    mac.layout.plist(target)
+    validate_agents(mac.layout)
     mac.change("kickstart", target, deadline)
     while time.monotonic() < deadline:
         runtimes, _ = discover(mac, deadline)
@@ -244,6 +287,7 @@ def transition(mac, mode, drained=False, dry_run=False, timeout=180, recover=Fal
                 if (plan(fresh, incoming) != (outgoing, incoming)
                         or fresh[outgoing]["pid"] != runtimes[outgoing]["pid"]):
                     raise Refused("runtime changed during preflight")
+                validate_agents(layout)
                 runtimes = fresh
         except Refused as exc:
             if not dry_run:

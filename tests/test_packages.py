@@ -1,0 +1,296 @@
+"""End-to-end offline installs with synthetic wheels and a simulated service host."""
+
+from copy import deepcopy
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+import venv
+from zipfile import ZipFile
+
+import bundle
+import controller
+import deploy
+import granite
+from macos import Refused
+import runtime_manifest as rm
+from tests import kh16_fixture as fixture
+from tests.test_controller import Fixture
+
+
+def wheel(directory, name, version, files, requires=""):
+    stem = f"{name.replace('-', '_')}-{version}"
+    metadata = f"{stem}.dist-info/"
+    path = directory / (stem + "-py3-none-any.whl")
+    with ZipFile(path, "w") as archive:
+        for key, value in files.items():
+            archive.writestr(key, value)
+        archive.writestr(metadata + "METADATA",
+                         f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n{requires}\n")
+        archive.writestr(metadata + "WHEEL",
+                         "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+        archive.writestr(metadata + "RECORD", "".join(k + ",,\n" for k in archive.namelist()))
+
+
+class Packages(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.m = rm.read_json(self.granite / "runtime.json")
+
+    def test_closed_schema_and_non_installable_template(self):
+        template = rm.read_json(fixture.TEMPLATE)
+        rm.validate(template, template=True)
+        with self.assertRaises(rm.Invalid):
+            rm.validate(template)
+        for key in self.m:
+            bad = self.m.copy()
+            del bad[key]
+            with self.subTest(key=key), self.assertRaises(rm.Invalid):
+                rm.validate(bad)
+        for change in (dict(schema_version=True), dict(schema_version=2), dict(runtime="ollama"),
+                       dict(release="../other"), dict(release="a/b"), dict(health="https://remote"),
+                       dict(platform="linux-x86_64"), dict(repo="a/.."), dict(repo="org/../../r"),
+                       dict(revision="main"), dict(ownership="shared"), dict(cache="/tmp"),
+                       dict(scripts={"../run": "a" * 64}), dict(parameters=[";id"]),
+                       dict(command="/bin/sh"), dict(python="/usr/bin/python"),
+                       dict(lock_sha256="b" * 63), dict(required={"mlx": "latest"}),
+                       dict(assets={}), dict(assets={"../tokenizer.json": dict(bytes=2)})):
+            with self.subTest(change=change), self.assertRaises(rm.Invalid):
+                rm.validate(dict(self.m, **change))
+        for value in (True, 1.5, 0, -1):
+            m = deepcopy(self.m)
+            m["assets"]["model.sig"]["bytes"] = value
+            with self.assertRaises(rm.Invalid):
+                rm.validate(m)
+        path = self.granite / "runtime.json"
+        path.write_text('{"release":"bad",' + json.dumps(self.m)[1:])
+        with self.assertRaises(rm.Invalid):
+            rm.load(self.granite, rm.sha(path))
+
+    def test_lock_validation(self):
+        lock = rm.read_json(self.granite / "lock.json")
+        for change in (dict(version="999"), dict(version="1 --index-url x"),
+                       dict(file="../mlx.whl"), dict(sha256=None), dict(url="http://example")):
+            bad = deepcopy(lock)
+            bad["wheels"]["mlx"].update(change)
+            with self.assertRaises(rm.Invalid):
+                rm.check_lock(bad, self.m)
+        del lock["wheels"]["mlx"]
+        with self.assertRaises(rm.Invalid):
+            rm.check_lock(lock, self.m)
+
+    def test_missing_or_drifted_manifest_lock_or_asset_before_stop(self):
+        asset = self.snapshot / "model.safetensors"
+        self.m["assets"][asset.name]["sha256"] = rm.sha(asset)
+        fixture.approve(self.granite, self.m)
+        self.install()
+        self.host.jobs["ollama"] = 41
+        for path in (self.granite / "runtime.json", self.granite / "lock.json", asset):
+            original = path.read_bytes()
+            path.unlink()
+            for replacement in (None, b"0" * len(original)):
+                if replacement:
+                    path.write_bytes(replacement)
+                with self.assertRaises(Refused):
+                    controller.transition(self.mac, "documents", drained=True)
+                self.assertEqual(controller.status(self.mac)["granite_packages"]["manifest"]
+                                 ["validation"], "failed")
+            path.write_bytes(original)
+        self.assertFalse(self.host.changes)
+
+    def test_redirected_environment_and_package_refused(self):
+        self.install()
+        self.host.jobs["ollama"] = 41
+        for path in (self.venv, self.granite):
+            renamed = path.rename(self.home / "elsewhere")
+            path.symlink_to(renamed)
+            with self.assertRaises(Refused):
+                controller.transition(self.mac, "documents", drained=True)
+            path.unlink()
+            renamed.rename(path)
+        with self.assertRaises((Refused, rm.Invalid)):
+            deploy.candidate(self.layout, self.home / "kh16-r3")
+        self.assertFalse(self.host.changes)
+
+    def make_bundle(self, omit_dependency=False):
+        # Simulate the acquisition host's pip download. Installation below uses real pip.
+        pins = dict(self.m["required"])
+        if not omit_dependency:
+            pins["transitive-lib"] = "1.2.3"
+
+        def download(*args):
+            self.assertEqual(args[0], "download")
+            self.assertIn("--no-deps", args)
+            self.assertIn("--only-binary=:all:", args)
+            wheels = Path(args[args.index("--dest") + 1])
+            files = {str(p.relative_to(self.site)): p.read_bytes() for p in self.site.rglob("*.py")}
+            for name, version in pins.items():
+                wheel(wheels, name, version, files if name == "mlx" else {},
+                      "Requires-Dist: transitive-lib==1.2.3\n" if name == "mlx" else "")
+
+        config = self.home / "template.json"
+        config.write_text(json.dumps(dict(self.m, release="candidate", python=None,
+                                          lock_sha256=None, model_json_sha256=None)))
+        inventory = self.home / "inventory.json"
+        inventory.write_text(json.dumps(dict(platform="darwin-arm64", implementation="cpython",
+                                             python=platform.python_version(), packages=pins)))
+        output = self.home / "offline bundle"
+        with patch.object(bundle, "pip", download):
+            pin = bundle.prepare(config, inventory, self.granite, output)
+        return output, pin
+
+    def test_offline_install_is_independent_and_reuses_cache(self):
+        self.install()
+        self.host.jobs["ollama"] = 41
+        source, pin = self.make_bundle()
+        weights = self.snapshot / "model.safetensors"
+        ino = weights.stat().st_ino
+        with self.layout.lock(), patch.dict(os.environ, {"PIP_INDEX_URL": "https://invalid.invalid"}):
+            package = deploy.stage(self.layout, source, pin)
+        shutil.rmtree(source)
+        self.assertFalse((package / ".venv").is_symlink())
+        self.assertFalse(list(package.rglob("*.safetensors")))
+        self.assertEqual(ino, weights.stat().st_ino)
+        self.assertEqual(controller.status(self.mac)["granite_packages"]["staged"], ["candidate"])
+        deploy.candidate(self.layout, package)
+        raw = subprocess.check_output([package / ".venv/bin/python", "-I", "-B",
+                                       deploy.SOURCE / "inventory.py"])
+        self.assertEqual(json.loads(raw)["packages"]["transitive-lib"], "1.2.3")
+        metadata, = (package / ".venv").rglob("transitive_lib-*.dist-info/METADATA")
+        metadata.unlink()
+        with self.assertRaisesRegex(Refused, "versions"):
+            deploy.candidate(self.layout, package)
+        self.assertFalse(self.host.changes)
+
+    def test_pip_check_blocks_incomplete_lock_and_partial_stage_can_be_removed(self):
+        source, pin = self.make_bundle(omit_dependency=True)
+        with self.assertRaises(subprocess.CalledProcessError):
+            deploy.stage(self.layout, source, pin)
+        package = self.layout.releases / "candidate"
+        self.assertFalse((package / "approved.json").exists())
+        with self.assertRaises(OSError):
+            deploy.candidate(self.layout, package)
+        deploy.remove_release(self.mac, "candidate", True)
+        self.assertFalse(package.exists())
+        self.assertTrue(self.snapshot.is_dir())
+
+    def test_bundle_integrity_before_venv_creation(self):
+        source, pin = self.make_bundle()
+        for path in (source / "lock.json", source / "runtime.json",
+                     source / "serve_granite.py", next((source / "wheels").iterdir())):
+            original = path.read_bytes()
+            path.write_bytes(original + b" ")
+            with self.assertRaises(rm.Invalid):
+                deploy.stage(self.layout, source, pin)
+            path.write_bytes(original)
+        with self.assertRaises(rm.Invalid):
+            deploy.stage(self.layout, source, "0" * 64)
+        self.assertFalse((self.layout.releases / "candidate").exists())
+
+
+class Upgrades(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.install()
+        self.original_agent = self.layout.agents["granite"].read_bytes()
+        self.managed = self.path.read_bytes()
+        self.add_package("update")
+
+    def add_package(self, name):
+        directory = self.layout.releases / name
+        directory.mkdir(mode=0o700)
+        venv.EnvBuilder(symlinks=True, with_pip=False).create(directory / ".venv")
+        shutil.copytree(self.site, directory / self.site.relative_to(self.granite), dirs_exist_ok=True)
+        for filename in (*fixture.SCRIPTS, "model.json", "lock.json"):
+            shutil.copy(self.granite / filename, directory)
+        m = rm.read_json(self.granite / "runtime.json")
+        # A compatible package can change the adapter and revision together.
+        m["release"] = name
+        m["revision"] = "a" * 40
+        snapshot = self.snapshot.parent / m["revision"]
+        shutil.copytree(self.snapshot, snapshot, dirs_exist_ok=True)
+        model = directory / "model.json"
+        model.write_text(json.dumps(dict(self.info, path=str(snapshot), revision=m["revision"])))
+        m["model_json_sha256"] = rm.sha(model)
+        script = directory / "serve_granite.py"
+        script.write_text("raise RuntimeError('new adapter executed')")
+        m["scripts"][script.name] = rm.sha(script)
+        fixture.approve(directory, m)
+
+    def test_exclusive_activation_rollback_and_cleanup(self):
+        self.host.jobs["ollama"] = 41
+        with self.assertRaisesRegex(Refused, "maintenance"):
+            deploy.activate(self.mac, "update", True)
+        self.host.jobs.clear()
+        with self.assertRaisesRegex(Refused, "drain"):
+            deploy.activate(self.mac, "update", False)
+        deploy.activate(self.mac, "update", True)
+        status = controller.status(self.mac)
+        self.assertEqual(status["granite_packages"]["selected"], "update")
+        self.assertEqual(status["granite_packages"]["rollback"], "kh16-r3")
+        self.assertEqual(status["runtimes"]["granite"]["configured_revision"], "a" * 40)
+        self.host.jobs["granite"] = 51
+        self.assertFalse(controller.status(self.mac)["runtimes"]["granite"]["identity_matches"])
+        self.host.granite_health = self.host.granite_health.replace(fixture.REVISION, "a" * 40)
+        self.assertTrue(controller.status(self.mac)["runtimes"]["granite"]["healthy"])
+        self.host.jobs.clear()
+        deploy.activate(self.mac, None, True)
+        self.assertEqual(self.layout.agents["granite"].read_bytes(), self.original_agent)
+        for name in ("update", "kh16-r3", "../../hub"):
+            with self.assertRaises((Refused, rm.Invalid)):
+                deploy.remove_release(self.mac, name, True)
+        self.add_package("third")
+        deploy.activate(self.mac, "third", True)
+        deploy.remove_release(self.mac, "update", True)
+        self.assertFalse((self.layout.releases / "update").exists())
+        self.assertTrue(self.snapshot.is_dir())
+        self.assertEqual(self.path.read_bytes(), self.managed)
+        self.assertFalse(self.host.changes)
+
+    def test_failed_candidate_and_unresolved_transition_leave_selection_unchanged(self):
+        package = self.layout.releases / "update"
+        (package / "lock.json").write_text("{}")
+        with self.assertRaises(Refused):
+            deploy.activate(self.mac, "update", True)
+        controller.Journal(self.layout).record("coding", release_pids=[99])
+        with self.assertRaisesRegex(Refused, "reconcile"):
+            deploy.activate(self.mac, "update", True)
+        self.assertEqual(self.original_agent, self.layout.agents["granite"].read_bytes())
+        self.assertFalse(self.host.changes)
+
+    def test_interrupted_activation_before_commit(self):
+        write = deploy.write_file
+
+        def interrupt(path, *args, **kwargs):
+            if path == self.layout.current / "manifest.json":
+                raise InterruptedError
+            write(path, *args, **kwargs)
+
+        with patch.object(deploy, "write_file", interrupt), self.assertRaises(InterruptedError):
+            deploy.activate(self.mac, "update", True)
+        self.assertTrue(controller.status(self.mac)["granite_packages"]["activation_pending"])
+        with self.assertRaisesRegex(Refused, "activation interrupted"):
+            controller.transition(self.mac, "coding")
+        deploy.recover_activation(self.mac, True)
+        self.assertEqual(self.layout.agents["granite"].read_bytes(), self.original_agent)
+        self.assertFalse(self.host.changes)
+
+    def test_interrupted_activation_after_commit(self):
+        unlink = Path.unlink
+
+        def interrupt(path, *args, **kwargs):
+            if path == self.layout.pending:
+                raise InterruptedError
+            unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", interrupt), self.assertRaises(InterruptedError):
+            deploy.activate(self.mac, "update", True)
+        deploy.recover_activation(self.mac, True)
+        self.assertEqual(self.layout.installation()["selected"], "update")
+        deploy.activate(self.mac, None, True)
+        self.assertEqual(self.layout.agents["granite"].read_bytes(), self.original_agent)
