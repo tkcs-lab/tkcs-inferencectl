@@ -14,6 +14,8 @@ from unittest.mock import patch, MagicMock
 
 import controller as ctl
 import deploy
+import granite
+from tests import kh16_fixture
 import macos
 from macos import Layout, Mac, Refused
 
@@ -30,7 +32,9 @@ class SimulatedHost:
         self.unhealthy = set()
         self.stuck = False
         self.disabled = ""
-        self.granite_health = '{"status":"ok"}'
+        self.granite_health = json.dumps(dict(status="ok", model=granite.MODEL,
+                                              revision=granite.REVISION, mlx_vlm=granite.MLX_VLM))
+        self.timeout = False
         self.stuck_endpoint = False
 
     def processes(self):
@@ -114,6 +118,8 @@ class SimulatedHost:
             if name == "ollama":
                 return result(out='{"models":[{"name":"qwen4:coder64k","extra":"private"}]}\n200')
             assert argv[-1].endswith("/healthz")
+            if self.timeout:
+                return result(28)
             return result(out=self.granite_health + "\n200")
         if argv[0] == "/usr/sbin/sysctl":
             return result(out="1" if argv[-1].startswith("kern.") else "used = 20.00M")
@@ -136,16 +142,10 @@ class Fixture(unittest.TestCase):
         self.path.parent.mkdir(parents=True)
         self.granite = home / "Granite & local"
         self.granite.mkdir()
-        (self.granite / "serve_granite.py").touch()
-        for exe in (home / "ollama", self.granite / "start-model.sh"):
-            exe.write_text("#!/bin/sh\nexit 1\n")
-            exe.chmod(0o700)
+        (home / "ollama").write_text("#!/bin/sh\nexit 1\n")
+        (home / "ollama").chmod(0o700)
         self.cache = home / "hub"
-        self.snapshot = (self.cache / "models--ibm-granite--granite-docling-v2-2b"
-                         / "snapshots" / macos.REVISION)
-        self.snapshot.mkdir(parents=True)
-        (self.snapshot / "config.json").touch()
-        (self.snapshot / "model.safetensors").touch()
+        kh16_fixture.prepare(self)
         self.original = plistlib.dumps({
             "Label": "name.tkcs.ollama",
             "ProgramArguments": [str(home / "ollama"), "serve"],
@@ -196,7 +196,9 @@ class Transitions(Fixture):
         self.assertEqual(self.report()["observed_mode"], "documents")
         self.select("coding", drained=True)
         self.assertEqual(self.host.changes, [
-            ("kickstart", "granite"), ("bootout", "granite"), ("kickstart", "ollama")])
+            ("bootout", "granite"), ("bootstrap", "granite"), ("kickstart", "granite"),
+            ("bootout", "granite"), ("bootout", "ollama"),
+            ("bootstrap", "ollama"), ("kickstart", "ollama")])
 
     def test_round_trip_and_standby(self):
         self.host.jobs["ollama"] = None  # login auto-registration
@@ -207,7 +209,7 @@ class Transitions(Fixture):
         self.assertEqual(self.report()["observed_mode"], "coding")
         self.select("standby", drained=True)
         self.assertEqual(self.host.changes, [
-            ("kickstart", "ollama"),
+            ("bootout", "ollama"), ("bootstrap", "ollama"), ("kickstart", "ollama"),
             ("bootout", "ollama"), ("bootstrap", "granite"), ("kickstart", "granite"),
             ("bootout", "granite"), ("bootstrap", "ollama"), ("kickstart", "ollama"),
             ("bootout", "ollama")])
@@ -298,6 +300,215 @@ except Refused as exc:
             self.select("documents", drained=True)
         self.assertFalse(self.host.changes)
 
+    def test_incomplete_kh16_layout_refused_before_any_launchctl_change(self):
+        self.host.jobs["ollama"] = 41
+        for filename in ("start-model.sh", "serve_granite.py", "model.json", ".venv/bin/python",
+                         ".venv/pyvenv.cfg", ".venv/bin/activate"):
+            with self.subTest(filename=filename):
+                path = self.granite / filename
+                saved = path.rename(path.with_suffix(".missing"))
+                try:
+                    with self.assertRaises(Refused):
+                        self.select("documents", drained=True)
+                finally:
+                    saved.rename(path)
+        self.assertFalse(self.host.changes)
+        self.assertFalse(self.journal.path.exists())
+
+    def test_all_snapshot_assets_required_before_stop(self):
+        self.host.jobs["ollama"] = 41
+        for filename in granite.ASSET_BYTES:
+            with self.subTest(filename=filename):
+                path = self.snapshot / filename
+                content = path.read_bytes()
+                path.write_bytes(content[:-1])
+                with self.assertRaisesRegex(Refused, "cache"):
+                    self.select("documents", drained=True)
+                path.write_bytes(content)
+        weights = self.snapshot / "model.safetensors"
+        weights.unlink()
+        weights.symlink_to(self.cache / "blobs/missing")
+        with self.assertRaisesRegex(Refused, "cache"):
+            self.select("documents", drained=True)
+        self.assertFalse(self.host.changes)
+
+    def test_hub_blob_link_allowed_but_redirected_asset_rejected(self):
+        self.host.jobs["ollama"] = 41
+        weights = self.snapshot / "model.safetensors"
+        blobs = self.snapshot.parent.parent / "blobs"
+        blobs.mkdir()
+        blob = weights.rename(blobs / "cache-blob")
+        weights.symlink_to("../../blobs/cache-blob")
+        self.select("documents", dry_run=True)
+        weights.unlink()
+        weights.symlink_to(blob.rename(self.home / "other-weights"))
+        with self.assertRaisesRegex(Refused, "cache link"):
+            self.select("documents", drained=True)
+        self.assertFalse(self.host.changes)
+
+    def test_model_json_must_describe_the_exact_configured_snapshot(self):
+        self.host.jobs["ollama"] = 41
+        metadata = self.granite / "model.json"
+        wrong = self.snapshot.parent / "another"
+        wrong.symlink_to(self.snapshot, target_is_directory=True)
+        for key in self.info:
+            for replacement in (None, str(wrong) if key == "path" else "unexpected"):
+                info = self.info.copy()
+                if replacement is None:
+                    del info[key]
+                else:
+                    info[key] = replacement
+                metadata.write_text(json.dumps(info))
+                with self.subTest(key=key, replacement=replacement), self.assertRaises(Refused):
+                    self.select("documents", drained=True)
+        for content in ('{"repo": "other", ' + json.dumps(self.info)[1:], "[]", "{"):
+            metadata.write_text(content)
+            with self.assertRaises(Refused):
+                self.select("documents", drained=True)
+        metadata.write_text(json.dumps(self.info))
+        real = self.snapshot.rename(self.snapshot.parent / "different-revision")
+        self.snapshot.symlink_to(real, target_is_directory=True)
+        with self.assertRaisesRegex(Refused, "pinned cache"):
+            self.select("documents", drained=True)
+        self.assertFalse(self.host.changes)
+
+    def test_reviewed_launcher_and_adapter_cannot_drift(self):
+        self.host.jobs["ollama"] = 41
+        for name in granite.SCRIPTS:
+            path = self.granite / name
+            content = path.read_bytes()
+            path.write_bytes(content + b"\n")
+            with self.assertRaisesRegex(Refused, "changed KH16"):
+                self.select("documents", drained=True)
+            path.write_bytes(content)
+        self.assertFalse(self.host.changes)
+
+    def test_environment_versions_and_imports_checked_before_stop(self):
+        self.host.jobs["ollama"] = 41
+        for path in self.site.glob("*.dist-info/METADATA"):
+            original = path.read_text()
+            path.write_text(original.replace("Version: ", "Version: 999."))
+            with self.subTest(path=path), self.assertRaisesRegex(Refused, "versions"):
+                self.select("documents", drained=True)
+            path.write_text(original)
+        (self.site / "mlx_vlm/prompt_utils.py").write_text("raise ImportError('private')")
+        with self.assertRaisesRegex(Refused, "imports"):
+            self.select("documents", drained=True)
+        self.assertNotIn("private", self.journal.log.read_text())
+        self.assertFalse(self.host.changes)
+
+    def test_copied_environment_cannot_fall_back_to_another_activation(self):
+        self.host.jobs["ollama"] = 41
+        (self.venv / "bin/activate").write_text("VIRTUAL_ENV=/missing\n")
+        with self.assertRaisesRegex(Refused, "activation"):
+            self.select("documents", drained=True)
+        self.assertFalse(self.host.changes)
+
+    def test_reported_identity_is_required_and_independent_of_configuration(self):
+        self.select("documents")
+        good = json.loads(self.host.granite_health)
+        report = self.report()["runtimes"]["granite"]
+        self.assertTrue(report["identity_matches"])
+        self.assertTrue(report["configuration_matches"])
+        for key in ("model", "revision", "mlx_vlm"):
+            for value in (None, "other"):
+                payload = good.copy()
+                if value is None:
+                    del payload[key]
+                else:
+                    payload[key] = value
+                self.host.granite_health = json.dumps(payload)
+                with self.subTest(key=key, value=value):
+                    result = self.report()
+                    self.assertFalse(result["healthy"])
+                    self.assertEqual(result["active_mode"], "documents")
+                    obs = result["runtimes"]["granite"]
+                    self.assertFalse(obs["identity_matches"])
+                    self.assertEqual(obs["observed_" + key], value)
+                    self.assertEqual(obs["configured_" + key], good[key])
+        for extra in ({"model_id": "other"}, {"model_revision": "wrong"}, {"ready": False}):
+            self.host.granite_health = json.dumps({**good, **extra})
+            self.assertFalse(self.report()["healthy"])
+        self.host.granite_health = '{"model":"other",' + json.dumps(good)[1:]
+        self.assertFalse(self.report()["healthy"])
+        self.host.granite_health = json.dumps(good)
+        (self.granite / "model.json").write_text(json.dumps({**self.info, "path": "/elsewhere"}))
+        report = self.report()["runtimes"]["granite"]
+        self.assertTrue(report["identity_matches"])
+        self.assertFalse(report["configuration_matches"])
+        self.assertFalse(report["healthy"])
+
+    def test_wrong_revision_cannot_finish_startup(self):
+        self.host.granite_health = self.host.granite_health.replace(granite.REVISION, "old")
+        with self.assertRaisesRegex(Refused, "readiness"):
+            self.select("documents", timeout=0.1)
+        self.assertEqual(self.report()["last_transition_result"], "failed")
+        self.assertEqual(self.host.changes, [("bootstrap", "granite"), ("kickstart", "granite")])
+
+    def test_dormant_stale_job_is_never_kickstarted_on_failed_refresh(self):
+        for failure in ("bootout", "bootstrap"):
+            self.host.jobs["granite"] = None
+            self.host.failure = failure
+            self.assertIn("remove dormant", self.select("documents", dry_run=True))
+            self.assertFalse(self.host.changes)
+            with self.assertRaises(Refused):
+                self.select("documents")
+            self.assertNotIn(("kickstart", "granite"), self.host.changes)
+            self.host.changes.clear()
+
+    def test_plist_drift_during_reregistration_blocks_start(self):
+        self.host.jobs["ollama"] = None
+        change = self.mac.change
+
+        def drift(action, name, deadline):
+            change(action, name, deadline)
+            if action == "bootout":
+                self.path.write_bytes(b"edited")
+
+        with patch.object(self.mac, "change", drift), self.assertRaisesRegex(Refused, "changed"):
+            self.select("coding")
+        self.assertEqual(self.host.changes, [("bootout", "ollama")])
+
+    def test_page_timeout_retains_owner_and_never_restarts(self):
+        self.select("documents")
+        mutations = self.host.changes.copy()
+        self.host.timeout = True
+        report = self.report()
+        self.assertEqual(report["active_mode"], "documents")
+        self.assertEqual(report["observed_mode"], "unhealthy")
+        self.assertFalse(report["healthy"])
+        runtime = report["runtimes"]["granite"]
+        self.assertTrue(runtime["active"] and runtime["ownership_verified"])
+        self.assertEqual(runtime["endpoint"], "unavailable")
+        self.assertIsNone(runtime["observed_revision"])
+        self.assertEqual(self.cli("health")[0], 1)
+        for drained in (True, False):
+            with self.assertRaisesRegex(Refused, "readiness"):
+                self.select("documents", drained=drained)
+        with self.assertRaisesRegex(Refused, "--drained"):
+            self.select("coding")
+        self.assertEqual(self.host.changes, mutations)
+        self.host.timeout = False
+        self.assertTrue(self.report()["healthy"])
+        self.select("documents")
+        self.assertEqual(self.host.changes, mutations)
+
+    def test_tcp_timeout_is_not_shutdown_evidence(self):
+        self.select("documents")
+        self.host.changes.clear()
+        connected = self.host.connect
+
+        def timeout(address, timeout):
+            if address[1] == 8095:
+                raise TimeoutError
+            return connected(address, timeout)
+
+        with patch.object(macos.socket, "create_connection", timeout):
+            self.assertEqual(self.report()["active_mode"], "documents")
+            with self.assertRaisesRegex(Refused, "unknown"):
+                self.select("coding", drained=True)
+        self.assertEqual(self.host.changes, [("bootout", "granite")])
+
     def test_granite_requires_positive_health(self):
         self.host.jobs["granite"] = 51
         for response in ("{}", "oops", '{"ready":false}', '{"ok":true,"revision":"other"}',
@@ -305,7 +516,7 @@ except Refused as exc:
             self.host.granite_health = response
             self.assertEqual(self.report()["observed_mode"], "unhealthy")
         self.host.granite_health = "ok"
-        self.assertEqual(self.report()["observed_mode"], "documents")
+        self.assertEqual(self.report()["observed_mode"], "unhealthy")
 
     def test_startup_error_no_fallback(self):
         self.host.jobs["granite"] = 51
@@ -317,14 +528,14 @@ except Refused as exc:
         self.assertEqual(report["last_transition_result"], "failed")
         self.assertEqual(report["observed_mode"], "standby")
 
-    def test_timeout_unhealthy_restart_requires_drain(self):
+    def test_timeout_does_not_restart_the_active_runtime(self):
         self.host.unhealthy.add("granite")
         with self.assertRaisesRegex(Refused, "readiness timeout"):
             self.select("documents", timeout=0.1)
         self.assertEqual(self.report()["observed_mode"], "unhealthy")
         self.assertEqual(self.cli("health")[0], 1)
-        with self.assertRaisesRegex(Refused, "--drained"):
-            self.select("documents")
+        with self.assertRaisesRegex(Refused, "readiness"):
+            self.select("documents", drained=True)
         self.select("standby", drained=True)
         self.assertEqual(self.host.jobs, {})
 
@@ -382,7 +593,7 @@ except Refused as exc:
         self.assertEqual(data["schema_version"], 1)
         self.assertEqual(data["memory"]["pressure"], "normal")
         self.assertEqual(data["memory"]["swap_used_bytes"], 20 * 1024**2)
-        self.assertEqual(data["runtimes"]["granite"]["configured_revision"], macos.REVISION)
+        self.assertEqual(data["runtimes"]["granite"]["configured_revision"], granite.REVISION)
         self.assertEqual(data["runtimes"]["ollama"]["loaded_models"], [{"name": "qwen4:coder64k"}])
         self.assertEqual(self.cli("health")[0], 0)
         for name in macos.PORTS:

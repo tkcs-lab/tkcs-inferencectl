@@ -95,6 +95,7 @@ def install(mac, directory, cache):
     files = {
         "original.plist": original,
         "controller.py": (SOURCE / "controller.py").read_bytes(),
+        "granite.py": (SOURCE / "granite.py").read_bytes(),
         "macos.py": (SOURCE / "macos.py").read_bytes(),
         "tkcs-inferencectl": f"#!{python} -I\n".encode() + entry,
     }

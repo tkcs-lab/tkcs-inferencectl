@@ -18,15 +18,24 @@ def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def observed(runtimes):
+def active_mode(runtimes):
+    """Report the verified owner independently of this sample's HTTP readiness."""
     active = [name for name, runtime in runtimes.items() if runtime["active"]]
     if len(active) > 1 or any(r["unmanaged_pids"] for r in runtimes.values()):
         return "inconsistent"
     if not active:
         return "standby"
-    if not runtimes[active[0]]["healthy"]:
-        return "unhealthy"
+    if not runtimes[active[0]]["ownership_verified"]:
+        return "unknown"
     return "coding" if active[0] == "ollama" else "documents"
+
+
+def observed(runtimes):
+    owner = active_mode(runtimes)
+    runtime = MODES.get(owner)
+    if owner == "unknown" or (runtime and not runtimes[runtime]["healthy"]):
+        return "unhealthy"
+    return owner
 
 
 def discover(mac, deadline=None):
@@ -108,6 +117,7 @@ def status(mac):
                          transition_timestamp=None, last_transition_result=None,
                          error="cannot read controller state", release_pids=[])
         actual = "unknown" if errors else observed(runtimes)
+        owner = "unknown" if errors else active_mode(runtimes)
         for name in PORTS:
             try:
                 layout.plist(name)
@@ -120,10 +130,17 @@ def status(mac):
         if actual == "inconsistent":
             errors.append("both runtimes active or unmanaged processes present")
         if actual == "unhealthy":
-            errors.append("active runtime is not ready or ownership is unverified")
+            if runtimes["granite"]["endpoint"] == "unavailable":
+                errors.append("Granite readiness unavailable during a possible page request")
+            elif runtimes["granite"]["configuration_matches"] is False:
+                errors.append("Granite scripts or model.json disagree with the pinned configuration")
+            elif runtimes["granite"]["identity_matches"] is False:
+                errors.append("Granite identity missing or inconsistent")
+            else:
+                errors.append("active runtime is not ready or ownership is unverified")
         if actual != state["requested_mode"]:
             errors.append("observed mode differs from requested mode")
-        return dict(schema_version=1, **state, observed_mode=actual, busy=not locked,
+        return dict(schema_version=1, **state, observed_mode=actual, active_mode=owner, busy=not locked,
                     runtimes=runtimes, memory=memory(), errors=errors,
                     healthy=not errors and state["last_transition_result"] == "success")
 
@@ -134,11 +151,11 @@ def plan(runtimes, target):
     outgoing = next((name for name, r in runtimes.items() if r["active"]), None)
     if outgoing:
         job = runtimes[outgoing]
-        if not job["managed"]:
-            raise Refused("active runtime has no verified launchd process")
-        if job["endpoint"] != "closed" and not job["listener_pids"]:
-            raise Refused("cannot verify endpoint ownership")
-    if target == outgoing and (not target or runtimes[target]["healthy"]):
+        if not job["ownership_verified"]:
+            raise Refused("cannot verify launchd ownership of process and endpoint")
+    if target == outgoing:
+        if target and not runtimes[target]["healthy"]:
+            raise Refused("runtime active but readiness unverified; retry later or drain to standby")
         return None, None
     return outgoing, target
 
@@ -149,6 +166,7 @@ def wait_for_stop(mac, outgoing, old_pids, deadline):
         if any(r["active"] for name, r in runtimes.items() if name != outgoing):
             raise Refused("another runtime appeared during shutdown")
         if (runtimes[outgoing]["launchd_state"] == "unloaded"
+                and runtimes[outgoing]["endpoint"] == "closed"
                 and not runtimes[outgoing]["active"] and not old_pids & pids):
             return
         time.sleep(0.5)
@@ -160,11 +178,17 @@ def start(mac, target, timeout):
     runtimes, _ = discover(mac, deadline)
     if observed(runtimes) != "standby":
         raise Refused("host no longer idle before startup")
-    if runtimes[target]["launchd_state"] == "unloaded":
-        mac.change("bootstrap", target, deadline)
-        runtimes, _ = discover(mac, deadline)
+    # A registered path says nothing about the settings cached by launchd.
+    # Never kickstart a registration inherited from login or a previous invocation.
+    if runtimes[target]["launchd_state"] == "not running":
+        mac.change("bootout", target, deadline)
+        wait_for_stop(mac, target, set(), deadline)
+    mac.layout.plist(target)
+    mac.change("bootstrap", target, deadline)
+    runtimes, _ = discover(mac, deadline)
     if observed(runtimes) != "standby" or runtimes[target]["launchd_state"] != "not running":
         raise Refused("unexpected state before kickstart")
+    mac.layout.plist(target)
     mac.change("kickstart", target, deadline)
     while time.monotonic() < deadline:
         runtimes, _ = discover(mac, deadline)
@@ -200,7 +224,9 @@ def transition(mac, mode, drained=False, dry_run=False, timeout=180, recover=Fal
             if outgoing:
                 actions.append(f"stop {outgoing} and verify release (--drained required)")
             if incoming:
-                actions.append(f"start {incoming} and verify readiness")
+                if runtimes[incoming]["launchd_state"] == "not running":
+                    actions.append(f"remove dormant {incoming} registration")
+                actions.append(f"bootstrap and start {incoming} and verify readiness")
             if dry_run:
                 prefix = "recovery requires --recover; " if interrupted else ""
                 return prefix + ", ".join(actions + [f"record {mode}"])
@@ -208,6 +234,13 @@ def transition(mac, mode, drained=False, dry_run=False, timeout=180, recover=Fal
                 raise Refused("interrupted transition; inspect status and specify --recover")
             if outgoing and not drained:
                 raise Refused("confirm outgoing workload drained with --drained")
+            # A dependency check can take seconds. Never stop from an old PID snapshot.
+            if incoming and outgoing:
+                fresh, _ = discover(mac)
+                if (plan(fresh, incoming) != (outgoing, incoming)
+                        or fresh[outgoing]["pid"] != runtimes[outgoing]["pid"]):
+                    raise Refused("runtime changed during preflight")
+                runtimes = fresh
         except Refused as exc:
             if not dry_run:
                 journal.audit(mode, "refused", str(exc))
@@ -267,7 +300,8 @@ def main(argv=None):
             if args.command == "status" and args.json:
                 print(json.dumps(report, sort_keys=True))
             else:
-                print(f"requested={report['requested_mode']} observed={report['observed_mode']} "
+                print(f"requested={report['requested_mode']} active={report['active_mode']} "
+                      f"observed={report['observed_mode']} "
                       f"transition={report['transition_state']} healthy={report['healthy']}")
                 for name, runtime in report["runtimes"].items():
                     print(f"{name}: {runtime['launchd_state']} pid={runtime['pid']} "

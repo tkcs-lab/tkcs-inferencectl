@@ -16,10 +16,11 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+import granite
+
+
 HOST = "192.168.121.102"
 PORTS = {"ollama": 11434, "granite": 8095}
-MODEL = "ibm-granite/granite-docling-v2-2b"
-REVISION = "1188de9c73d1944d15bbd03ea8691fffe9d1ac09"
 LAUNCHCTL = "/bin/launchctl"
 
 
@@ -111,17 +112,10 @@ def validate_runtime(job):
     if not executable.is_absolute() or not executable.is_file() or not os.access(executable, os.X_OK):
         raise Refused(f"{name} executable missing or not executable")
     if name == "granite":
-        with executable.open("rb") as launcher:
-            if not launcher.readline(512).startswith(b"#!/"):
-                raise Refused("Granite launcher needs an absolute shebang")
-        directory = Path(job["WorkingDirectory"])
-        cache = Path(job["EnvironmentVariables"]["HF_HUB_CACHE"])
-        snapshot = cache / ("models--" + MODEL.replace("/", "--")) / "snapshots" / REVISION
-        if not (directory / "serve_granite.py").is_file():
-            raise Refused("Granite adapter missing")
-        if not (snapshot / "config.json").is_file() or not any(
-                f.is_file() for f in snapshot.glob("*.safetensors")):
-            raise Refused("Granite revision not found in local Hub cache")
+        try:
+            granite.preflight(job)
+        except granite.Invalid as exc:
+            raise Refused(str(exc)) from None
 
 
 def run(argv, deadline=None, timeout=5):
@@ -192,42 +186,34 @@ def probe(name, deadline):
         with socket.create_connection((HOST, port), timeout=timeout):
             pass
     except ConnectionRefusedError:
-        return "closed", []
+        return "closed", {}
     except OSError:
-        return "unknown", []
+        return "unknown", {}
 
     route = "/api/ps" if name == "ollama" else "/healthz"
     response = run(["/usr/bin/curl", "-q", "--noproxy", "*", "--silent", "--max-time", "2",
                     "--max-filesize", "1048576", "--write-out", "\\n%{http_code}",
                     f"http://{HOST}:{port}{route}"], deadline, timeout=3)
     body, _, code = response.stdout.rpartition("\n")
+    if response.returncode == 28 or code in ("502", "503", "504"):
+        return "unavailable", {}
     if response.returncode or code != "200":
-        return "unhealthy", []
+        return "unhealthy", {}
     try:
-        data = json.loads(body)
+        data = json.loads(body, object_pairs_hook=granite.unique_fields)
     except (ValueError, RecursionError):
         data = None
     if name == "granite":
-        positive = ("ok", "healthy", "ready", "up")
-        if isinstance(data, dict):
-            flags = [data[key] for key in ("ok", "ready", "healthy") if key in data]
-            if ((not flags and "status" not in data) or any(flag is not True for flag in flags)
-                    or data.get("error") or str(data.get("status", "ok")).lower() not in positive
-                    or any(data.get(key, MODEL) != MODEL for key in ("model_id", "model"))
-                    or any(data.get(key, REVISION) != REVISION for key in ("revision", "model_revision"))):
-                return "unhealthy", []
-        elif body.strip().lower() not in positive:
-            return "unhealthy", []
-        return "ready", []
+        return granite.health(data)
     if not isinstance(data, dict) or data.get("error") or not isinstance(data.get("models"), list):
-        return "unhealthy", []
+        return "unhealthy", {}
     models = []
     for model in data["models"]:
         if not isinstance(model, dict) or not isinstance(model.get("name"), str):
-            return "unhealthy", []
+            return "unhealthy", {}
         models.append({key: model[key] for key in ("name", "size", "size_vram", "expires_at")
                        if key in model and isinstance(model[key], (str, int))})
-    return "ready", models
+    return "ready", {"loaded_models": models}
 
 
 class Mac:
@@ -293,29 +279,44 @@ class Mac:
             state, pid = jobs[name]
             owned = descendants(table, pid)
             matched = {p for p, (_, cmd) in table.items() if PATTERNS[name].search(cmd)}
-            listening, endpoint, models = set(), "unknown", []
+            listening, endpoint, details = set(), "unknown", {}
             try:
                 listening = listeners(port, deadline)
                 if local:
-                    endpoint, models = probe(name, deadline)
+                    endpoint, details = probe(name, deadline)
             except Refused as exc:
                 errors.append(f"{name}: {exc}")
+            unmanaged = (matched | listening) - owned
+            managed = bool(matched & owned)
+            owned_listener = bool(listening & owned)
+            # A full accept queue can time out even at TCP connect. Only an
+            # independently verified live listener makes this an availability issue.
+            if (local and endpoint == "unknown" and state == "running" and managed
+                    and owned_listener and not unmanaged):
+                endpoint = "unavailable"
             if endpoint == "unknown":
                 errors.append(f"{name} endpoint state unknown")
-            unmanaged = (matched | listening) - owned
-            active = bool(pid or matched or listening or endpoint in ("ready", "unhealthy")
+            active = bool(pid or matched or listening or endpoint not in ("closed", "unknown")
                           or state not in ("unloaded", "not running"))
-            managed = bool(matched & owned)
-            healthy = bool(state == "running" and managed and listening & owned
-                           and not unmanaged and endpoint == "ready")
-            runtime = dict(launchd_state=state, pid=pid, managed=managed,
-                           process_pids=sorted(owned | matched),
-                           listener_pids=sorted(listening), unmanaged_pids=sorted(unmanaged),
-                           endpoint=endpoint, port=port, active=active, healthy=healthy)
-            if name == "ollama":
-                runtime["loaded_models"] = models if endpoint == "ready" else None
+            verified = bool(state == "running" and managed and not unmanaged
+                            and (endpoint == "closed" or owned_listener))
+            if name == "granite":
+                details = {**granite.identity_fields(), **details}
+                if endpoint == "ready":
+                    try:
+                        granite.configured_snapshot(self.layout.plist(name))
+                    except (Refused, granite.Invalid):
+                        details["configuration_matches"] = False
+                        endpoint = "unhealthy"
+                    else:
+                        details["configuration_matches"] = True
             else:
-                runtime.update(configured_model=MODEL, configured_revision=REVISION)
+                details.setdefault("loaded_models", None)
+            runtime = dict(launchd_state=state, pid=pid, managed=managed,
+                           ownership_verified=verified, process_pids=sorted(owned | matched),
+                           listener_pids=sorted(listening), unmanaged_pids=sorted(unmanaged),
+                           endpoint=endpoint, port=port, active=active,
+                           healthy=verified and endpoint == "ready", **details)
             runtimes[name] = runtime
         return runtimes, errors, set(table)
 
