@@ -132,12 +132,16 @@ class Layout:
             raise Refused(f"missing or invalid {name} LaunchAgent") from None
 
 
-def validate_runtime(job):
+def validate_executable(job):
     name = job["Label"].split(".")[-1]
     executable = Path(job.get("Program", job["ProgramArguments"][0]))
     if not executable.is_absolute() or not executable.is_file() or not os.access(executable, os.X_OK):
         raise Refused(f"{name} executable missing or not executable")
-    if name == "granite":
+
+
+def validate_runtime(job):
+    validate_executable(job)
+    if job["Label"] == "name.tkcs.granite":
         try:
             granite.preflight(job)
         except granite.Invalid as exc:
@@ -278,7 +282,7 @@ class Mac:
                 "bootout": [target], "kickstart": [target]}
         output([LAUNCHCTL, action, *args[action]], deadline)
 
-    def observe(self, deadline=None):
+    def observe(self, deadline=None, *, include_config=False):
         errors = []
         jobs = {}
         for name in PORTS:
@@ -300,13 +304,15 @@ class Mac:
             local = False
             errors.append("inference IP is not local")
 
-        try:
-            job = self.layout.plist("granite")
-            manifest, _ = granite.definition(job)
-        except (Refused, granite.Invalid):
-            # Installation also uses observation before any package is selected.
-            # Keep collecting PID and endpoint evidence even on package failure.
-            manifest = None
+        # Only status needs the configured identity of a stopped Granite job.
+        # A failed identity lookup can deny readiness, never erase PID evidence.
+        manifest = None
+        if include_config or jobs["granite"][1] is not None:
+            try:
+                job = self.layout.plist("granite")
+                manifest, _ = granite.definition(job)
+            except (Refused, granite.Invalid):
+                pass
         runtimes = {}
         for name, port in PORTS.items():
             state, pid = jobs[name]

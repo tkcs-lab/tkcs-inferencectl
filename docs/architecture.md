@@ -14,11 +14,17 @@
 ## Transition invariants
 
 1. Under lock, read the journal and sample both services. Compare the launchd label's registered path and PID against the expected agent, the process tree from `ps`, and listening PIDs from `lsof`. Recognize `ollama serve`, `ollama runner`, `ollama_llama_server`, `start-model.sh` and `serve_granite.py`. Unknown launchctl output, missing domain, unreadable process data, ambiguous ownership, two active jobs, foreign listeners and stray runners prevent a switch. Command-line matching can conservatively flag unrelated commands. Investigate them manually.
-2. Check both installed plist digests and manual activation flags. Check the incoming executable, disabled override and [Granite prerequisites](#kh16-preflight) before stopping the owner. Refresh discovery after preflight before authorizing a stop. A matching healthy selection is idempotent. A matching active but unready selection fails without a restart, even with `--drained`. Dry runs check prerequisites and describe registration changes and acknowledgements without modifying the journal or services.
+2. Verify that no activation is pending. Check both installed plist digests, service identities and manual activation flags. Check the incoming executable and disabled override. Only a Granite start requires [Granite preflight](#kh16-preflight). Refresh discovery after preflight before authorizing a stop. A matching healthy selection is idempotent. A matching active but unready selection fails without a restart, even with `--drained`. Dry runs check prerequisites and describe registration changes and acknowledgements without modifying the journal or services.
 3. For any stop of an active runtime, require `--drained`. Neither Ollama model residency nor the Granite health route is an active-request count. No reliable workflow or in-flight request signal was supplied. Pause upstream submissions and check the whole workflow externally. Keep it paused through the switch. Bifrost retains governance.
-4. Atomically replace `state.json` with the request, UTC timestamp, outgoing PIDs and an in-progress marker. Append metadata-only events to `transitions.jsonl`. After bootout, require job removal, loss of all captured PIDs including descendants, no matching process or listener, and TCP refusal at the old address. A timeout, HTTP error or failed inspection cannot prove shutdown. Budget 60 seconds for stop. A failed or interrupted shutdown retains PID evidence for the next invocation.
+4. Atomically replace `state.json` with the request, UTC timestamp, outgoing PIDs and an in-progress marker. Append metadata-only events to `transitions.jsonl`. After bootout, require job removal, loss of all captured PIDs including descendants, no matching process or listener, and TCP refusal at the old address. A timeout, HTTP error or failed inspection cannot prove shutdown. Budget 60 seconds for stop. A failed or interrupted shutdown retains PID evidence for the next invocation. If a previously tracked child is still alive outside the outgoing tree on refresh, record a failed handover with the prior PIDs before any bootout. Retrying cannot clear a live orphan.
 5. Rediscover before starting, refresh the target registration as described above, and rediscover after bootstrap. Start only from verified standby. Wait up to `--timeout` seconds (default 180, range 1–900 including registration) for managed process, owned listener, successful probe and absence of the other runtime. Native commands have independent timeouts capped by the remaining phase budget. Initial inspection is separate. Polling adds up to half a second. No recursive retries, process kills or automatic rollback.
 6. Record success or failure, then unlock. Failure may leave a partially started runtime. A marker without a live writer indicates interruption. Explicit recovery repeats discovery and all normal safeguards. Rejected preconditions leave the previously accepted request intact. A dry run and lock contention do not append events.
+
+### Failure isolation (F05)
+
+The installed service record and both LaunchAgents are controller safety inputs. They remain mandatory even for standby. The selected Granite release files, dependency lock, environment and cached assets determine Granite eligibility. They can fail independently of those safety inputs. Discovery skips the idle Granite definition during transitions. A running job can fail identity or readiness checks while its launchd ownership, process tree and listener remain verifiable.
+
+Only an explicit request can stop that owner after drain. Standby stops there. An explicit coding switch must also validate Ollama and verify full Granite release before starting it. A documents start checks the complete package before disrupting an owner and repeats static checks before bootstrap and kickstart. A damaged selection can be replaced under the normal offline activation or rollback checks. There is no exception for an ambiguous owner, an unknown endpoint, agent drift, live outgoing processes or pending activation.
 
 ## Package selection and recovery
 
@@ -52,9 +58,12 @@ The host must own `192.168.121.102`. Connections go directly to that address. HT
 | Field | Meaning |
 | --- | --- |
 | `schema_version`, `controller_version` | Integer 1 and controller release string |
+| `controller_healthy` | Boolean. A stable locked sample with readable idle journal, trusted installed agents, no pending activation, no live orphan evidence and verified exclusive ownership or standby. Independent of readiness, prior request success and package contents. |
+| `active_runtime_healthy` | Boolean readiness of the verified physical owner in this sample. Null in standby or without a unique verified owner. See the per-runtime ownership and endpoint fields for evidence. |
+| `mode_availability` | Object keyed by `coding`, `documents` and `standby`. Each has boolean `available`, nullable `reason` and nullable boolean `requires_drain`. See below. |
 | `granite_packages.selected`, `rollback` | Installed and previous release IDs. Null if unavailable. A rollback pointer is revalidated at use. |
 | `granite_packages.staged`, `incomplete`, `activation_pending` | Other approved release IDs with readable definitions, other incomplete/unreadable entries and an activation recovery flag. Recheck candidates with deploy.py before drain. |
-| `granite_packages.manifest` | When inspectable, runtime, release, schema_version, sha256, lock_sha256, python, validation, dependencies, assets and hashed_assets. Validation is `static_checks_passed` or `failed`. Dependencies are `versions_checked`, assets are `inventory_checked`, or either can be `failed` or `unchecked`. hashed_assets lists only verified digest names. Failure may omit identity or digest fields. Status reads metadata and assets without importing package code. Only full preflight exercises activation and imports. |
+| `granite_packages.manifest` | When inspectable, runtime, release, schema_version, sha256, lock_sha256, python, validation, dependencies, assets and hashed_assets. Validation is `static_checks_passed`, `failed` or `unchecked` if the installation or agent could not be read. Dependencies are `versions_checked`, assets are `inventory_checked`, or either can be `failed` or `unchecked`. hashed_assets lists only verified digest names. Failure may omit identity or digest fields. Status reads metadata and assets without importing package code. Only full preflight exercises activation and imports. |
 | `requested_mode` | Last accepted mode, or null before first selection |
 | `active_mode` | Verified physical owner (`coding` or `documents`) even during a health timeout, `standby` with no activity, `inconsistent` for conflicting ownership or `unknown` if unverified |
 | `observed_mode` | `coding`, `documents`, `standby`, `unhealthy`, `inconsistent` (concurrent or foreign activity), or `unknown` (incomplete observation) |
@@ -69,6 +78,36 @@ The host must own `192.168.121.102`. Connections go directly to that address. HT
 | `runtimes.granite.identity_matches`, `configuration_matches` | Response identity comparison and separate local script/metadata/path comparison. Each is null when that check was not performed. The local comparison runs after positive HTTP readiness. |
 | `memory.pressure`, `memory.swap`, `memory.swap_used_bytes` | macOS pressure level (normal, warning, critical or raw level), native swap summary and approximate used bytes. Unsupported readings are null and do not control switching. |
 
-For example, while a managed Granite listener is present but its health request times out, `active_mode` remains `documents`, `observed_mode` is `unhealthy`, `endpoint` is `unavailable`, and overall `healthy` is false. Poll status again. Do not trigger a restart or release on this signal.
+### Reading health and availability (F06)
+
+`healthy` and the exit code of `health` cover the entire deployment. A successful request must agree with the observation, with healthy controller checks and no reported errors, including selected package or prospective start check failures. This remains conservative even when just one mode is impaired.
+
+`available` means the current checks allow considering that selection. For a different active owner `requires_drain` is true even if its endpoint is unready. It is false when no stop is needed and null when unavailable. The reason is null if available, otherwise one of the following.
+
+- `controller_blocked` applies to all routine modes during contention, interruption or unsafe lifecycle observations.
+- `package_unavailable` means Granite failed or lacked static validation.
+- `runtime_unready` means an existing owner cannot be reselected as healthy.
+- `start_check_failed` means an incoming executable or launchd enablement check failed.
+
+Availability is advisory and does not run imports or certify a start. A fresh dry run and transition still check their own prerequisites. No status value establishes workflow completion or authorizes a stop.
+
+For example, with healthy coding and a missing Granite lock the following fields can coexist in one status sample (excerpt).
+
+```json
+{
+  "healthy": false,
+  "controller_healthy": true,
+  "active_mode": "coding",
+  "active_runtime_healthy": true,
+  "granite_packages": {"manifest": {"validation": "failed"}},
+  "mode_availability": {
+    "coding": {"available": true, "reason": null, "requires_drain": false},
+    "documents": {"available": false, "reason": "package_unavailable", "requires_drain": null},
+    "standby": {"available": true, "reason": null, "requires_drain": true}
+  }
+}
+```
+
+While a managed Granite listener is present but its health request times out, `active_mode` remains `documents`, `observed_mode` is `unhealthy`, `endpoint` is `unavailable`, and overall `healthy` is false. Poll status again. Do not trigger a restart or release on this signal.
 
 CPU, memory and GPU reclamation must be confirmed on hardware. Process exit and port closure are the lifecycle gates. Memory pressure by itself cannot establish ownership.

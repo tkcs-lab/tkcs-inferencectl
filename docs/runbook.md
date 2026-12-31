@@ -131,7 +131,7 @@ Run individual commands as needed. Define `ctl` as above on each new session. Ex
 | Action | Command |
 | --- | --- |
 | Inspect | `"$ctl" status` or `"$ctl" status --json` |
-| Verify current selection | `"$ctl" health` |
+| Check overall deployment health | `"$ctl" health` |
 | Plan a switch | `"$ctl" mode documents --dry-run` |
 | Start from standby | `"$ctl" mode coding` or `"$ctl" mode documents` |
 | Switch after verified coding drain | `"$ctl" mode documents --drained --timeout 300` |
@@ -139,7 +139,7 @@ Run individual commands as needed. Define `ctl` as above on each new session. Ex
 | Release the host after drain | `"$ctl" mode standby --drained` |
 | Read last 100 lines per stream | `"$ctl" logs ollama` or `"$ctl" logs granite` |
 
-For each disruptive action, prevent new submissions, verify with the operator that all agent steps, tool calls, page requests and pending retries have completed, and only then acknowledge with `--drained`. A quiet socket, unloaded model or gap between pages is insufficient. Verify `health` and status before reopening the selected workload. Never automatically set this flag or schedule mode changes.
+For each disruptive action, prevent new submissions, verify with the operator that all agent steps, tool calls, page requests and pending retries have completed, and only then acknowledge with `--drained`. A quiet socket, unloaded model or gap between pages is insufficient. Inspect `health` and status before reopening the selected workload. For an isolated package failure follow [Granite recovery](#damaged-granite-package). Never automatically set this flag or schedule mode changes.
 
 Re-selecting a healthy mode keeps its PID. Re-selecting an active but unready mode fails without restarting it, even with `--drained`. For a deliberate restart, drain, explicitly select standby, verify release, then select the desired mode. When starting a dormant job, expect the controller to boot out the old registration and bootstrap the checked plist before kickstart.
 
@@ -156,6 +156,14 @@ The private `current/transitions.jsonl` contains time, mode, event and sanitized
 - **Startup failed or timed out.** The incoming job may still be warming up. Do not start the other runtime. Check status and logs. If it becomes healthy, explicitly reselect the same mode to record success. Otherwise drain and return to standby when safe. Correct the cause before retrying.
 - **Unknown, inconsistent or unmanaged.** Pause both workflows. Check GUI login, local address, launchctl job paths, service overrides, `ps -axww -o pid=,ppid=,command=`, listeners and plist integrity locally. Resolve bypasses with their owners under maintenance. If the controller cannot verify ownership, it refuses even standby. Restore reviewed configuration or use owner-approved manual shutdown, then verify both sides independently.
 - **Logout or reboot.** Re-establish the worker GUI login. Both labels can appear in launchctl as `not running`. Neither should have a PID or listener even if the journal still requests an active mode. Review any discrepancy and manually choose the desired mode.
+
+### Damaged Granite package
+
+1. Inspect `"$ctl" status --json`. A missing lock, changed manifest or damaged asset can make `health` exit 1 while coding remains healthy. Check `controller_healthy`, `active_mode`, `active_runtime_healthy`, the individual runtime evidence and `granite_packages.manifest.validation`. If the only failure is the inactive Granite package, leave healthy coding running. Record the degradation and keep documents closed.
+2. For an explicit coding start from standby, verify `mode_availability.coding.available`, run `"$ctl" mode coding --dry-run` and then `"$ctl" mode coding`. Confirm a successful coding request, healthy managed Ollama and inactive Granite before allowing coding work. Overall health stays negative until Granite is repaired.
+3. If Granite owns the host, pause new work and verify the full conversion has drained even if readiness or identity is failing. Review `"$ctl" mode standby --dry-run` and explicitly run `"$ctl" mode standby --drained` for shutdown. Verify PID and listener release. For a deliberate handover directly to coding, use the corresponding coding dry run and `"$ctl" mode coding --drained` instead. Neither occurs automatically.
+4. For repair, independently check the retained rollback target or a newly staged release **before stopping a service for maintenance**. Follow the [upgrade and rollback procedure](#upgrade-or-roll-back-granite). A damaged selected package need not pass preflight to replace it. The incoming candidate must pass, including the shared cache. If both releases need a damaged asset, keep documents unavailable until the approved asset is restored and checked. A previous-release pointer may refer to a damaged package after rollback. Never assume it is usable.
+5. If the controller checks fail, follow the specific interruption, ownership or agent recovery instructions first. A pending activation requires the administrator's activation recovery procedure. Never edit a pin, delete a journal or bypass an ownership check to enable a mode.
 
 ## Upgrade or roll back Granite
 
@@ -187,6 +195,7 @@ Keep the controller installed. Use its matching checkout. No step selects a work
 
 Use a dedicated restricted key from `192.168.121.101` to `worker@192.168.121.102`, pinned host key, batch mode, no TTY, forwarding, user RC or shell access. A forced-command dispatcher must compare the **entire** `SSH_ORIGINAL_COMMAND` to literal allowed strings, then exec the installed absolute path with a fixed argv array. Reject everything else. Never run user text via a shell, eval or interpolated script. Keep deployment operations, including inventory, bundle, staging, activation, rollback, recovery, removal and `check-granite`, local to the administrator. Do not expose recovery, logs, arbitrary options or credentials.
 
+- Show overall deployment health, controller safety, active runtime readiness and selected package validation separately using [status JSON v1](architecture.md#status-json-v1). Keep the deployment warning visible when coding is healthy and documents is unavailable. Use per-mode availability only to guide manual actions. Disable routine actions on unknown schema, missing evidence, stale status or controller failure. Refresh and dry-run before changing modes. Endpoint availability and the drain requirement never confirm drain.
 - Read-only allowlist includes `status --json` and `health`. Allow a separate literal `mode <selection> --dry-run` for each of the three known selections.
 - Give administrators separate confirmed actions for each literal mode. Offer a start without acknowledgement from standby. Offer the corresponding `--drained` variant only after an explicit human confirmation on that invocation. Do not automatically retry, switch on failures or infer drain from telemetry.
 - Exit 0 means the command completed. For status, evaluate the JSON health flag even on exit 0. Exit 1 indicates refusal, failure or negative health. Exit 2 indicates invalid arguments. Capture stderr separately. Allow time for observation, offline preflight (including up to 30 seconds for activation and imports), 60-second shutdown and the selected startup budget. On transport errors reconnect and query status first.

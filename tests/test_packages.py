@@ -307,6 +307,41 @@ class Upgrades(Fixture):
         self.assertEqual(self.original_agent, self.layout.agents["granite"].read_bytes())
         self.assertFalse(self.host.changes)
 
+    def test_explicit_rollback_from_invalid_active_selection(self):
+        with self.layout.lock():
+            deploy.activate(self.mac, "update", True)
+        self.host.granite_health = self.host.granite_health.replace(fixture.REVISION, "a" * 40)
+        controller.transition(self.mac, "documents")
+        (self.layout.releases / "update/runtime.json").write_bytes(b"corrupt")
+        with self.layout.lock():
+            with self.assertRaisesRegex(Refused, "maintenance"):
+                deploy.activate(self.mac, None, True)
+            deploy.candidate(self.layout, self.granite)
+        controller.transition(self.mac, "standby", drained=True)
+        with self.layout.lock():
+            with self.assertRaisesRegex(Refused, "drain"):
+                deploy.activate(self.mac, None, False)
+            deploy.activate(self.mac, None, True)
+        self.assertEqual(self.layout.agents["granite"].read_bytes(), self.original_agent)
+        self.assertEqual(self.path.read_bytes(), self.managed)
+        report = controller.status(self.mac)
+        self.assertTrue(report["healthy"])
+        self.assertTrue(report["mode_availability"]["documents"]["available"])
+        self.assertEqual(report["active_mode"], "standby")
+        self.assertEqual(self.host.changes[-1], ("bootout", "granite"))
+        self.assertFalse(self.host.jobs)
+
+    def test_invalid_selection_cannot_skip_rollback_candidate_checks(self):
+        with self.layout.lock():
+            deploy.activate(self.mac, "update", True)
+            (self.layout.releases / "update/lock.json").unlink()
+            (self.granite / "lock.json").unlink()
+            with self.assertRaises(Refused):
+                deploy.activate(self.mac, None, True)
+        self.assertEqual(self.layout.installation()["selected"], "update")
+        self.assertFalse(self.layout.pending.exists())
+        self.assertFalse(self.host.changes)
+
     def test_interrupted_activation_before_commit(self):
         write = deploy.write_file
 

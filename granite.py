@@ -213,6 +213,7 @@ def inspect(job):
         result.update(assets="inventory_checked", dependencies="failed",
                       hashed_assets=sorted(k for k, v in m["assets"].items() if "sha256" in v))
         require(environment_pins(directory).items() <= env.items())
+        require(os.access(directory / ".venv/bin/python", os.X_OK))
         python = "python" + m["python"].rsplit(".", 1)[0]
         site = directory / ".venv/lib" / python / "site-packages"
         for dist in distributions(path=[str(site)]):

@@ -35,3 +35,11 @@
 - [ ] Record static validation, dependency and asset status, selected release and configured identity. Check hashes against independent evidence where available. Record absent weight attestation explicitly. Perform the recognition, health, exclusivity, drain, recovery and SSH checks above with the permanent package.
 - [ ] Stage a second approved test release while serving. Check CLI status, unchanged PID and no new service. Use isolated fixtures for bad pins, failed imports, incomplete installs and both activation interruption windows. Check refusal and explicit recovery.
 - [ ] Pause, drain, reach verified standby and unload dormant registrations. Activate and check the new manifest and previous pointer, unchanged Ollama bytes and logs, no automatic start and successful explicit documents acceptance. Repeat for explicit rollback. Recheck old identity and reference output. Verify cleanup of an unprotected retired test release preserves both protected packages and shared assets. Retain private audit evidence.
+
+## Failure isolation and health domains
+
+Use a disposable test installation and isolated cache fixtures for fault injection. Never corrupt production files, shared blobs or the KH16 experiment.
+
+- [ ] **F05** With coding active, exercise an invalid selected manifest, missing lock and truncated asset separately. Verify refusal of documents before bootout, stable Ollama PID, explicit drained standby and subsequent coding availability. Confirm no automatic action.
+- [ ] **F05** With a verified Granite owner and damaged selection, verify refusal without drain, then explicit drained standby and full process and listener release. Independently validate a retained candidate, perform offline rollback, verify standby and explicitly test documents again. Check unchanged Ollama configuration. Use test doubles for ambiguous ownership, stale PIDs, unknown ports, pending activation and altered agents. Each must block routine switching.
+- [ ] **F06** Record JSON for healthy coding with broken Granite, standby, an unready managed runtime and a blocked controller. Compare the four [health and availability signals](architecture.md#reading-health-and-availability-f06) to independent observations. Confirm overall health stays negative on selected package failure. Verify no endpoint or mode flag is used as evidence of drain.
