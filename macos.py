@@ -99,12 +99,11 @@ class Layout:
             path = self.current / "manifest.json"
             check_private(path)
             record = rm.read_json(path)
-            if "selected" in record:
-                selected = rm.release(record["selected"])
-                previous = record["previous"]
-                if previous is not None:
-                    rm.require(isinstance(previous, dict) and rm.release(previous["release"]) != selected)
-                    rm.digest(previous["granite"])
+            selected = rm.release(record["selected"])
+            previous = record["previous"]
+            if previous is not None:
+                rm.require(isinstance(previous, dict) and rm.release(previous["release"]) != selected)
+                rm.digest(previous["granite"])
             return record
         except (rm.Invalid, KeyError, OSError):
             raise Refused("invalid installation record") from None
@@ -124,7 +123,7 @@ class Layout:
             if (job["Label"] != "name.tkcs." + name or job.get("KeepAlive")
                     or job.get("RunAtLoad")):
                 raise ValueError
-            if name == "granite" and "selected" in manifest:
+            if name == "granite":
                 if (job["WorkingDirectory"] != str(self.releases / manifest["selected"])
                         or job["EnvironmentVariables"]["HOME"] != str(self.home)):
                     raise Refused("Granite selection disagrees with installed agent")

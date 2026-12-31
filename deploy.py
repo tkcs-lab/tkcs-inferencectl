@@ -119,10 +119,11 @@ def stage(layout, source, pin):
 def independent_python(home):
     executable = Path(sys.executable)
     experiment = home / "kh16-r3"
-    if (executable.is_relative_to(experiment)
-            or executable.resolve().is_relative_to(experiment.resolve())
-            or Path(sys.prefix).resolve().is_relative_to(experiment.resolve())):
-        raise Refused("use a permanent Python installation outside KH16")
+    if any(executable.is_relative_to(root)
+           or executable.resolve().is_relative_to(root.resolve())
+           or Path(sys.prefix).resolve().is_relative_to(root.resolve())
+           for root in (experiment, adapter.releases(home))):
+        raise Refused("use a permanent Python installation outside KH16 and Granite releases")
 
 
 def install(mac, directory, cache):
@@ -257,7 +258,8 @@ def activate(mac, release, drained):
     job = candidate(layout, layout.releases / rm.release(release))
     new = plistlib.dumps(job)
     digest = hashlib.sha256(new).hexdigest()
-    if rollback and digest != record["previous"]["granite"]:
+    previous = record["previous"]
+    if previous and release == previous["release"] and digest != previous["granite"]:
         raise Refused("previous Granite package changed")
     mac.check_enabled("granite")
     maintenance(mac, drained)

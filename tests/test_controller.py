@@ -15,7 +15,6 @@ from unittest.mock import patch, MagicMock
 import controller as ctl
 import deploy
 from tests import kh16_fixture as granite
-from tests import kh16_fixture
 import macos
 from macos import Layout, Mac, Refused
 
@@ -145,7 +144,7 @@ class Fixture(unittest.TestCase):
         (home / "ollama").write_text("#!/bin/sh\nexit 1\n")
         (home / "ollama").chmod(0o700)
         self.cache = home / ".cache/huggingface/hub"
-        kh16_fixture.prepare(self)
+        granite.prepare(self)
         self.original = plistlib.dumps({
             "Label": "name.tkcs.ollama",
             "ProgramArguments": [str(home / "ollama"), "serve"],

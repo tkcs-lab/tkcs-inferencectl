@@ -3,10 +3,10 @@
 import json
 import os
 import platform
-import sys
 from pathlib import Path
 import stat
 import subprocess
+import sys
 
 from runtime_manifest import Invalid, load, read_json, regular, release, require, sha
 
@@ -41,6 +41,9 @@ def definition(job):
                 "unexpected Granite launcher or offline configuration")
         trusted(home, directory)
         require(not directory.stat().st_mode & 0o077, "expected private Granite directory")
+        marker = regular(directory / "staging.sha256", 64)
+        require(marker.read_bytes() == env["TKCS_RUNTIME_SHA256"].encode("ascii"),
+                "staging pin disagrees with Granite agent")
         m, pins = load(directory, env["TKCS_RUNTIME_SHA256"])
         require(m["release"] == directory.name, "Granite release mismatch")
         return m, pins
@@ -60,15 +63,15 @@ def configured_snapshot(job, m):
         for name, digest in m["scripts"].items():
             if sha(regular(directory / name, 65536)) != digest:
                 raise Invalid(f"missing or changed Granite {name}")
-        info = read_json(directory / "model.json", m["model_json_sha256"])
+        info = read_json(regular(directory / "model.json", 65536), m["model_json_sha256"])
         model, revision, mlx = identity(m)
         if (info.get("repo") != model or info.get("revision") != revision
                 or info.get("mlx_vlm") != mlx or not aliases_match(info, model, revision, mlx)):
             raise Invalid("unexpected Granite model.json identity")
         snapshot = cache / ("models--" + model.replace("/", "--")) / "snapshots" / revision
+        expected = Path(env["HOME"]).resolve() / snapshot.relative_to(env["HOME"])
         if (info.get("path") != str(snapshot) or not snapshot.is_dir()
-                or snapshot.resolve(strict=True) != Path(env["HOME"]).resolve() /
-                snapshot.relative_to(env["HOME"])):
+                or snapshot.resolve(strict=True) != expected):
             raise Invalid("Granite model.json path does not match pinned cache snapshot")
         return snapshot
     except (OSError, ValueError, RuntimeError) as exc:
@@ -166,7 +169,7 @@ def identity(m):
 
 
 def aliases_match(data, model, revision, mlx):
-    return (all(data.get(k, model) == model for k in ("model_id", "repo", "repo_id"))
+    return (all(data.get(k, model) == model for k in ("model", "model_id", "repo", "repo_id"))
             and data.get("model_revision", revision) == revision
             and data.get("mlx_vlm_version", mlx) == mlx)
 

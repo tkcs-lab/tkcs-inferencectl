@@ -7,8 +7,6 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
-import sys
-import unittest
 from unittest.mock import patch
 import venv
 from zipfile import ZipFile
@@ -16,7 +14,6 @@ from zipfile import ZipFile
 import bundle
 import controller
 import deploy
-import granite
 from macos import Refused
 import runtime_manifest as rm
 from tests import kh16_fixture as fixture
@@ -71,6 +68,32 @@ class Packages(Fixture):
         path.write_text('{"release":"bad",' + json.dumps(self.m)[1:])
         with self.assertRaises(rm.Invalid):
             rm.load(self.granite, rm.sha(path))
+
+    def test_correctly_hashed_conflicting_adapter_metadata_is_refused(self):
+        path = self.granite / "model.json"
+        for field in ("model", "model_id", "repo_id", "model_revision", "mlx_vlm_version"):
+            path.write_text(json.dumps({**self.info, field: "conflict"}))
+            self.m["model_json_sha256"] = rm.sha(path)
+            fixture.approve(self.granite, self.m)
+            with self.subTest(field=field), self.assertRaisesRegex(Refused, "identity"):
+                deploy.candidate(self.layout, self.granite)
+        self.assertFalse(self.host.changes)
+
+    def test_staged_pin_and_record_must_agree_with_selection(self):
+        self.install()
+        self.host.jobs["ollama"] = 41
+        marker = self.granite / "staging.sha256"
+        original = marker.read_bytes()
+        marker.write_bytes(b"b" * 64)
+        with self.assertRaisesRegex(Refused, "staging pin"):
+            controller.transition(self.mac, "documents", drained=True)
+        marker.write_bytes(original)
+        record = self.layout.installation()
+        del record["selected"]
+        (self.layout.current / "manifest.json").write_text(json.dumps(record))
+        with self.assertRaisesRegex(Refused, "installation record"):
+            controller.transition(self.mac, "documents", drained=True)
+        self.assertFalse(self.host.changes)
 
     def test_lock_validation(self):
         lock = rm.read_json(self.granite / "lock.json")
@@ -178,6 +201,27 @@ class Packages(Fixture):
         deploy.remove_release(self.mac, "candidate", True)
         self.assertFalse(package.exists())
         self.assertTrue(self.snapshot.is_dir())
+
+    def test_interrupted_stage_cannot_replace_or_activate_over_an_existing_owner(self):
+        self.install()
+        self.host.jobs["ollama"] = 41
+        source, pin = self.make_bundle()
+        with patch.object(bundle, "provision", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                deploy.stage(self.layout, source, pin)
+        packages = controller.status(self.mac)["granite_packages"]
+        self.assertEqual(packages["selected"], "kh16-r3")
+        self.assertEqual(packages["incomplete"], ["candidate"])
+        with self.assertRaises(FileExistsError):
+            deploy.stage(self.layout, source, pin)
+        with self.assertRaises(Refused):
+            deploy.activate(self.mac, "candidate", True)
+        self.assertFalse(self.host.changes)
+        self.host.jobs.clear()
+        with self.assertRaises(OSError):
+            deploy.activate(self.mac, "candidate", True)
+        deploy.remove_release(self.mac, "candidate", True)
+        self.assertTrue(self.granite.exists())
 
     def test_bundle_integrity_before_venv_creation(self):
         source, pin = self.make_bundle()

@@ -135,7 +135,9 @@ def package_status(layout, errors):
                 granite.trusted(layout.home, path)
                 check_private(path / "approved.json")
                 receipt = rm.read_json(path / "approved.json")
-                manifest, _ = rm.load(path, receipt.get("sha256"))
+                pin = rm.digest(receipt.get("sha256"))
+                rm.require(rm.regular(path / "staging.sha256", 64).read_bytes() == pin.encode())
+                manifest, _ = rm.load(path, pin)
                 rm.require(manifest["release"] == path.name)
                 result["staged"].append(path.name)
             except (OSError, rm.Invalid, Refused):
