@@ -1,6 +1,6 @@
 # tkcs-inferencectl
 
-Manual control of the shared Mac Studio `tkcs-llm-1` (192.168.121.102). A one-shot Python CLI manages two user LaunchAgents as `worker`. There is no controller service, scheduler, model download or automatic failover.
+Manual control of the shared Mac Studio `tkcs-llm-1` (192.168.121.102). A one-shot Python CLI manages `name.tkcs.ollama.plist` and `name.tkcs.granite.plist` in the `worker` account’s `~/Library/LaunchAgents/`. Both jobs can register at login and stay dormant until explicitly selected. There is no controller service, scheduler, model download or automatic failover.
 
 | Requested mode | Ollama · 11434 | Granite-Docling · 8095 |
 | --- | --- | --- |

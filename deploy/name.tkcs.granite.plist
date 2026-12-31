@@ -30,8 +30,8 @@
     <key>Umask</key>
     <integer>63</integer>
     <key>StandardOutPath</key>
-    <string>@STDOUT_DIR@/name.tkcs.granite.stdout.log</string>
+    <string>@STDOUT_DIR@/granite.out.log</string>
     <key>StandardErrorPath</key>
-    <string>@STDERR_DIR@/name.tkcs.granite.stderr.log</string>
+    <string>@STDERR_DIR@/granite.err.log</string>
 </dict>
 </plist>

@@ -187,6 +187,17 @@ class Transitions(Fixture):
             code = ctl.main(args)
         return code, out.getvalue(), err.getvalue()
 
+    def test_both_agents_registered_at_login_remain_dormant_until_selected(self):
+        self.host.jobs = {"ollama": None, "granite": None}
+        self.select("standby")
+        self.assertEqual(self.report()["observed_mode"], "standby")
+        self.assertFalse(self.host.changes)
+        self.select("documents")
+        self.assertEqual(self.report()["observed_mode"], "documents")
+        self.select("coding", drained=True)
+        self.assertEqual(self.host.changes, [
+            ("kickstart", "granite"), ("bootout", "granite"), ("kickstart", "ollama")])
+
     def test_round_trip_and_standby(self):
         self.host.jobs["ollama"] = None  # login auto-registration
         self.select("coding")
@@ -392,9 +403,32 @@ except Refused as exc:
 
 
 class Deployment(Fixture):
+    def test_worker_settings_and_log_convention(self):
+        logs = self.home / "Library/Logs/tkcs-code"
+        logs.mkdir(parents=True, mode=0o700)
+        original = plistlib.loads(self.original)
+        original.update(KeepAlive=True, StandardOutPath=str(logs / "ollama.out.log"),
+                        StandardErrorPath=str(logs / "ollama.err.log"), EnvironmentVariables={
+                            "HOME": str(self.home), "OLLAMA_CONTEXT_LENGTH": "65536",
+                            "OLLAMA_FLASH_ATTENTION": "1", "OLLAMA_HOST": "192.168.121.102:11434",
+                            "OLLAMA_KEEP_ALIVE": "-1", "OLLAMA_KV_CACHE_TYPE": "q8_0",
+                            "OLLAMA_MAX_LOADED_MODELS": "1", "OLLAMA_NO_CLOUD": "1",
+                            "OLLAMA_NUM_PARALLEL": "1",
+                        })
+        self.path.write_bytes(plistlib.dumps(original))
+        self.install()
+        self.assertEqual(self.layout.plist("ollama"), dict(original, KeepAlive=False, RunAtLoad=False))
+        granite = self.layout.plist("granite")
+        self.assertEqual(granite["StandardOutPath"], str(logs / "granite.out.log"))
+        self.assertEqual(granite["StandardErrorPath"], str(logs / "granite.err.log"))
+
     def test_install_repeat_restore(self):
         self.install()
         self.install()
+        granite_path = self.home / "Library/LaunchAgents/name.tkcs.granite.plist"
+        self.assertEqual(granite_path.parent, self.path.parent)
+        self.assertTrue(granite_path.is_file())
+        self.assertFalse((self.layout.current / granite_path.name).exists())
         job = self.layout.plist("ollama")
         expected = plistlib.loads(self.original)
         expected.update(KeepAlive=False, RunAtLoad=False)
@@ -412,6 +446,9 @@ class Deployment(Fixture):
         self.assertEqual(self.path.read_bytes(), self.original)
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o644)
         self.assertFalse(cli.exists())
+        self.assertFalse(granite_path.exists())
+        archived, = self.layout.root.glob("rollback-*/name.tkcs.granite.plist")
+        self.assertEqual(plistlib.loads(archived.read_bytes()), granite)
         self.assertFalse(self.host.changes)
 
     def test_install_refuses_live_experiment_and_missing_cache(self):
@@ -436,6 +473,46 @@ class Deployment(Fixture):
         with self.assertRaisesRegex(Refused, "competing"):
             self.install()
         self.assertFalse(self.layout.current.exists())
+
+    def test_modified_granite_is_never_overwritten_or_retired(self):
+        self.install()
+        granite = self.layout.agents["granite"]
+        granite.write_bytes(b"operator edits")
+        managed = self.path.read_bytes()
+        with self.assertRaisesRegex(Refused, "changed"):
+            self.install()
+        with self.assertRaisesRegex(Refused, "changed"):
+            deploy.uninstall(self.mac)
+        self.assertEqual(granite.read_bytes(), b"operator edits")
+        self.assertEqual(self.path.read_bytes(), managed)
+
+    def test_prior_layout_rollback_does_not_claim_an_unrelated_agent(self):
+        self.install()
+        current = self.layout.current
+        granite = self.layout.agents["granite"]
+        granite.rename(current / granite.name)
+        manifest = json.loads((current / "manifest.json").read_bytes())
+        del manifest["granite_path"]
+        (current / "manifest.json").write_text(json.dumps(manifest))
+        granite.write_bytes(b"separately installed")
+        deploy.uninstall(self.mac)
+        self.assertEqual(granite.read_bytes(), b"separately installed")
+        self.assertEqual(self.path.read_bytes(), self.original)
+
+    def test_interrupted_install_can_resume(self):
+        def interrupt(path, *args, **kwargs):
+            if path == self.path:
+                raise InterruptedError
+            return macos.write_file(path, *args, **kwargs)
+
+        with patch.object(deploy, "write_file", interrupt):
+            with self.assertRaises(InterruptedError):
+                self.install()
+        self.assertTrue(self.layout.agents["granite"].is_file())
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.install()
+        self.assertFalse(self.layout.plist("ollama")["RunAtLoad"])
+        self.assertEqual((self.layout.current / "original.plist").read_bytes(), self.original)
 
     def test_rollback_refuses_active_or_drifted(self):
         self.install()

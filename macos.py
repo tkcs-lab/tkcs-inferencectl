@@ -43,7 +43,7 @@ def check_private(path, directory=False):
         raise Refused("expected private worker-owned controller files and directory")
 
 
-def write_file(path, data, mode=0o600):
+def write_file(path, data, mode=0o600, *, replace=True):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
         try:
             tmp.write(data)
@@ -51,7 +51,11 @@ def write_file(path, data, mode=0o600):
             os.fchmod(tmp.fileno(), mode)
             os.fsync(tmp.fileno())
             tmp.close()
-            os.replace(tmp.name, path)
+            if replace:
+                os.replace(tmp.name, path)
+            else:
+                # Publish a complete new agent without clobbering a competing file.
+                os.link(tmp.name, path)
         finally:
             Path(tmp.name).unlink(missing_ok=True)
 
@@ -61,10 +65,8 @@ class Layout:
         self.home = home
         self.root = home / "Library/Application Support/TKCS/inferencectl"
         self.current = self.root / "current"
-        self.agents = {
-            "ollama": home / "Library/LaunchAgents/name.tkcs.ollama.plist",
-            "granite": self.current / "name.tkcs.granite.plist",
-        }
+        self.agents = {name: home / "Library/LaunchAgents" / f"name.tkcs.{name}.plist"
+                       for name in PORTS}
 
     @contextmanager
     def lock(self, shared=False):

@@ -69,7 +69,9 @@ def install(mac, directory, cache):
     layout = mac.layout
     current = layout.current
     path = layout.agents["ollama"]
-    if path.with_name("name.tkcs.granite.plist").exists():
+    granite_path = layout.agents["granite"]
+    granite_present = os.path.lexists(granite_path)
+    if granite_present and not current.exists():
         raise Refused("review competing Granite plist in LaunchAgents")
     existing, mode = read_original(path)
     if current.exists():
@@ -83,6 +85,7 @@ def install(mac, directory, cache):
         validate_runtime(job)
 
     managed = plistlib.dumps(ollama)
+    granite_data = plistlib.dumps(granite)
     if existing not in (original, managed):
         raise Refused("Ollama LaunchAgent changed; reconcile manually")
     python = sys.executable
@@ -91,20 +94,22 @@ def install(mac, directory, cache):
     entry = (SOURCE / "tkcs-inferencectl").read_bytes().split(b"\n", 1)[1]
     files = {
         "original.plist": original,
-        "name.tkcs.granite.plist": plistlib.dumps(granite),
         "controller.py": (SOURCE / "controller.py").read_bytes(),
         "macos.py": (SOURCE / "macos.py").read_bytes(),
         "tkcs-inferencectl": f"#!{python} -I\n".encode() + entry,
     }
     manifest = dict(mode=mode, original=hashlib.sha256(original).hexdigest(),
                     ollama=hashlib.sha256(managed).hexdigest(),
-                    granite=hashlib.sha256(files["name.tkcs.granite.plist"]).hexdigest())
+                    granite=hashlib.sha256(granite_data).hexdigest(),
+                    granite_path=str(granite_path))
     files["manifest.json"] = json.dumps(manifest).encode()
     if current.exists():
         if any((current / key).read_bytes() != data for key, data in files.items()):
             raise Refused("different installation present; review and uninstall before updating")
-        if existing == managed:
-            return
+        if granite_present:
+            layout.plist("granite")
+            if existing == managed:
+                return
 
     require_offline(mac)
     for name in layout.agents:
@@ -119,10 +124,13 @@ def install(mac, directory, cache):
         for key, data in files.items():
             write_file(stage / key, data, 0o700 if key == "tkcs-inferencectl" else 0o600)
         stage.rename(current)
-    # Back up before replacing the sole existing LaunchAgent. A retry can finish this step.
+    # The backup and manifest are in place before either LaunchAgent changes.
+    if not granite_present:
+        write_file(granite_path, granite_data, replace=False)
     if read_original(path) != (existing, mode):
         raise Refused("Ollama changed during installation")
-    write_file(path, managed, mode)
+    if existing != managed:
+        write_file(path, managed, mode)
 
 
 def uninstall(mac):
@@ -139,8 +147,16 @@ def uninstall(mac):
     if (hashlib.sha256(original).hexdigest() != manifest["original"]
             or hashlib.sha256(existing).hexdigest() not in (manifest["ollama"], manifest["original"])):
         raise Refused("backup or live Ollama plist changed; reconcile manually")
-    write_file(path, original, manifest["mode"])
+    granite_path = layout.agents["granite"]
+    # Earlier installations kept Granite inside current and never owned this path.
+    retire_granite = (manifest.get("granite_path") == str(granite_path)
+                      and os.path.lexists(granite_path))
+    if retire_granite:
+        layout.plist("granite")
     archive = Path(tempfile.mkdtemp(prefix="rollback-", dir=layout.root))
+    if retire_granite:
+        granite_path.rename(archive / granite_path.name)
+    write_file(path, original, manifest["mode"])
     current.rename(archive / "retired")
     print(f"Retained private backup and history in {archive}")
 
