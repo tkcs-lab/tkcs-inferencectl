@@ -1,6 +1,6 @@
 # Mac Studio runbook
 
-**Release gate.** The initial release is blocked until [source and inventory review](manifest.md#initial-release-gate) is complete. These commands apply to a subsequently approved checkout containing both inputs. Never deploy a template with missing pins.
+Use an approved revision with the [production source and inventory](manifest.md#initial-release-inputs). Independently approve the assembled runtime before staging.
 
 ## Before installation
 
@@ -37,7 +37,7 @@ test "$(git rev-parse HEAD)" = "$revision"
 
 Use native darwin-arm64 CPython 3.15.3 with matching ABI, compatible macOS, venv and compatible pip supporting `--python` (22.3+). Use `-E -s -B` on checkout scripts with sibling imports. `-I` removes the script directory. The installed controller uses its own absolute isolated shebang and explicitly adds its private directory. Standalone inventory collection uses `-I -B`. Pip subprocesses remain isolated.
 
-Set `wheels` to the retained wheel-only directory and `package` to a new private output path. Use the reviewed inventory and scripts from the checkout.
+Set `wheels` to the retained wheel-only directory and `package` to a new private output path. Use only the committed scripts and complete inventory from the approved checkout. No existing runtime directory, virtual environment, local model metadata or weights are needed for packaging. The retained-wheel command runs offline.
 
 ```sh
 release=granite-docling-v2-2b-r1
@@ -132,7 +132,7 @@ The private `current/transitions.jsonl` contains time, mode, event and sanitized
 ## Failure and interruption
 
 - **Granite health unavailable.** A page can occupy the adapter's single HTTP thread. Check `active_mode`, `ownership_verified` and the listener before interpreting readiness. Wait and sample again. Do not use this signal as an instruction to switch, restart or declare drain. Verify full conversion completion with the owner before any stop.
-- **Identity mismatch.** Keep traffic paused. Compare the configured and observed fields in `status --json`, the four fields in `model.json` and the actual Hub directory. The supplied adapter reports its configured identity. This does not certify the weights. If already running, follow the drain and standby procedure before correcting the deployment.
+- **Identity mismatch.** Keep traffic paused. Compare the configured and observed fields in `status --json`, the four fields in `model.json` and the actual Hub directory. The production adapter reports its configured identity. This does not certify the weights. If already running, follow the drain and standby procedure before correcting the deployment.
 - **Registration refresh failed.** Check the GUI domain, label, plist path, permissions and disabled overrides. Inspect both runtimes before retrying. Never kickstart a stale job by hand.
 - **Lock busy.** Wait for the invocation to finish and inspect status. Do not unlink the lock.
 - **Connection lost.** Reconnect and inspect. launchd jobs persist across SSH disconnect. A lost CLI may leave a transition interrupted. With the writer gone, inspect PIDs, ownership, ports and logs. Review `"$ctl" mode standby --dry-run`. If safe, explicitly reconcile with `"$ctl" mode standby --recover`, adding `--drained` only after verified drain if an active runtime must stop. Recovery also supports either active selection. It cannot bypass other safeguards.

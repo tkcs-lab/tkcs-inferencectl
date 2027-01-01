@@ -2,14 +2,12 @@
 
 The [initial release input](../manifests/granite-docling-v2-2b-r1.json) and versioned sources define an immutable release. Use `granite-docling-v2-2b-r1`, then r2, r3 and so on for changed artifacts. Never reassign an approved ID. Only the build template permits a null lock digest. [Preparation](runbook.md#production-build) creates a portable bundle containing exactly runtime.json, lock.json, start-model.sh, serve_granite.py and wheels/. V1 packages with local metadata are incompatible. Status JSON stays at v1.
 
-## Initial release gate
+## Initial release inputs
 
-**Blocked.** Two null approval pins deliberately fail validation. Obtain these exact inputs before approving the first build.
+- [runtime/inventory.json](../runtime/inventory.json) preserves all 70 captured CPython 3.15.3 darwin-arm64 distributions including transitive dependencies and tooling. Its raw SHA-256 is `7d5b669c5eacf97439c93fb2cbfe5f2411118470d65423ad2232d6cfefda9f73`. The template pins the normalized packages digest described below. Keep the approved binary wheels separately.
+- [runtime/start-model.sh](../runtime/start-model.sh) launches [runtime/serve_granite.py](../runtime/serve_granite.py) under isolated Python with the two required listener arguments. The template pins both production files. The reviewed source before adaptation had SHA-256 `258c36f6ba4bc1c554c65a499684aa2e9f70f35678b8d1bd27f8a3b4da5bc886`. The production adapter validates the endpoint before loading the local snapshot. Completion IDs begin with `granite-` and temporary page directories with `granite-page-`.
 
-1. The original reviewed `serve_granite.py`, SHA-256 `258c36f6ba4bc1c554c65a499684aa2e9f70f35678b8d1bd27f8a3b4da5bc886`. Review the minimal edit to consume the two validated launcher arguments (bind, decimal port) without defaults. Commit as `runtime/serve_granite.py` and pin its new digest. The original launcher's bytes matched the repository fixture. The [production launcher](../runtime/start-model.sh) now forwards both fields under isolated Python.
-2. The complete captured inventory.json from native CPython 3.15.3 darwin-arm64, original SHA-256 `7d5b669c5eacf97439c93fb2cbfe5f2411118470d65423ad2232d6cfefda9f73`. This file digest differs from the normalized packages digest. Review all 70 normalized package/version pairs including transitive dependencies and tooling. Commit as `runtime/inventory.json` with exactly `implementation`, `platform`, `python` and `packages` as emitted by inventory.py. Pin the packages digest below. Never infer the missing versions.
-
-Confirm native `<doclang>`, temperature 0.0, 16,384-token budget, lossless RGB PNG conversion, no enhancement or DocLang repair, unchanged response validation, HTTP routes, offline loading and sensitive-data logging restrictions in source review and fixture acceptance. These behaviors cannot be established from script digests alone.
+The adapter accepts the native `<doclang>` prompt and one inline page image. It converts transport to lossless RGB PNG without enhancement, generates at temperature 0.0 with a maximum budget of 16,384 tokens and returns the model text unchanged. Missing closing markers fail without repair. Verify recognition, HTTP responses, offline behavior and sensitive-data logging on hardware before admitting traffic.
 
 ## Runtime fields
 

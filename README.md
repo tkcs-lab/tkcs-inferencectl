@@ -8,7 +8,7 @@ Manual control of a shared Mac Studio. A one-shot Python CLI manages `name.tkcs.
 | `documents` | stopped | serving |
 | `standby` | stopped | stopped |
 
-**Production build blocked.** The [initial release](manifests/granite-docling-v2-2b-r1.json) needs the approved adapter and full dependency inventory. See the [release gate](docs/manifest.md#initial-release-gate). The launcher is in [runtime/](runtime/). Synthetic test fixtures cannot approve recognition behavior.
+The [initial release](manifests/granite-docling-v2-2b-r1.json) pins the [production adapter](runtime/serve_granite.py), [launcher](runtime/start-model.sh) and [70-package inventory](runtime/inventory.json). [Build offline from retained wheels](docs/runbook.md#production-build) with independent native CPython 3.15.3 on macOS arm64. Review and approve the resulting manifest separately before staging.
 
 [Set site endpoints and cache](docs/runbook.md#site-configuration) before offline staging. Each runtime binds an explicit local IPv4 address and distinct port. A fresh venv lives under `~/Library/Application Support/TKCS/granite/releases/<release>/`. Existing verified Hub assets stay in place.
 

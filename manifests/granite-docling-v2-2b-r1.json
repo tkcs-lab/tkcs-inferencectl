@@ -16,7 +16,7 @@
   },
   "scripts": {
     "start-model.sh": "1aae22f40f63f86cbaea30b30064c00e48eb990984fe7028d092a680895db8fb",
-    "serve_granite.py": null
+    "serve_granite.py": "9994819ef0bdaf5e350cf44b79b592398f51d1cfcf43743538b4ec0e5d425927"
   },
   "repo": "ibm-granite/granite-docling-v2-2b",
   "revision": "1188de9c73d1944d15bbd03ea8691fffe9d1ac09",
@@ -50,5 +50,5 @@
   "health": "granite-healthz-v1",
   "parameters": "adapter-defined-v1",
   "ownership": "exclusive-gpu",
-  "inventory_sha256": null
+  "inventory_sha256": "b36d26a7ebffab11d05fc632ef883c8070b5c0fc152fe90eabe8ca8ef82e2825"
 }
