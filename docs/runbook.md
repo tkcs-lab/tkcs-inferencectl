@@ -161,6 +161,8 @@ Re-selecting a healthy mode keeps its PID. Re-selecting an active but unready mo
 
 On startup failure, compare stderr with the status `error` and the terminal journal event. The reason names the failed predicate. `phase` separates registration, kickstart, acquisition and readiness. `observation=inconsistent` indicates conflicting samples, `unavailable` indicates missing evidence or readiness, and `unsafe` indicates a failed safety check. Compare each label, PID, owner and listener list with `recheck` when present. `unattributed` means a process or listener fell outside the sampled tree. The closing ownership check does not repeat HTTP, so its endpoint reads `unchecked`. Elapsed and remaining seconds cover only startup. No polling history is written.
 
+After kickstart, an unknown TCP result on the target can consume the startup budget even before launchd reports its PID. Allow the command to finish. Acquisition advances to readiness only when both ownership checks agree on a running process. A timeout with `phase=acquisition` can therefore show a PID in one or both reads. Use the [temporary capture](acceptance.md#temporary-capture-for-one-transition) during planned hardware acceptance.
+
 The private `current/transitions.jsonl` contains time, mode, event and sanitized failure text. It excludes requests and command output. Runtime logs can contain sensitive data from the existing applications. Keep them local, restrict access and include them in the site's log retention plan. Retain the controller directory at 0700, lock, state, audit and Granite log files at 0600. Use the installer-generated absolute Python entry point for SSH.
 
 ## Failure and interruption

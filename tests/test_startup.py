@@ -128,7 +128,7 @@ class Startup(Fixture):
         self.assertEqual(self.elapsed, 1.25)
         self.assertEqual(self.host.changes, [("bootstrap", "ollama"), ("kickstart", "ollama")])
         message = str(caught.exception)
-        for field in ("listener_pids changed", "phase=readiness", "observation=inconsistent",
+        for field in ("listener_pids changed", "phase=acquisition", "observation=inconsistent",
                       "state=running pid=41 owner=managed", "listeners=[41] endpoint=ready",
                       "listeners=[]", "elapsed=1.250s remaining=0.000s"):
             self.assertIn(field, message)
@@ -276,14 +276,114 @@ class Startup(Fixture):
         with self.defer_process():
             self.assert_poll_refused("cannot safely acquire", listen)
 
-    def test_unknown_endpoint_during_acquisition(self):
+    def test_unknown_before_pid_then_ready(self):
+        probes = []
+
         def connect(address, timeout):
-            if self.elapsed and address[1] == self.settings["granite"]["port"]:
+            if (address[1] == self.settings["ollama"]["port"]
+                    and self.host.changes[-1:] == [("kickstart", "ollama")]):
+                probes.append(self.elapsed)
+                if not self.host.jobs["ollama"]:
+                    raise TimeoutError
+            return self.host.connect(address, timeout)
+
+        def advance(seconds):
+            self.elapsed += seconds
+            self.host.jobs["ollama"] = 41
+
+        with self.defer_process(), patch.object(macos.socket, "create_connection", connect), \
+                patch.object(self, "sleep", advance):
+            self.assertEqual(self.start_coding(), "coding verified")
+        self.assertEqual(probes, [0, 0.5])
+        self.assertEqual(self.host.changes, [("bootstrap", "ollama"), ("kickstart", "ollama")])
+
+    def test_unknown_endpoint_during_acquisition(self):
+        budgets = []
+
+        def connect(address, timeout):
+            if (address[1] == self.settings["granite"]["port"]
+                    and self.host.changes[-1:] == [("kickstart", "granite")]):
+                budgets.append(timeout)
                 raise TimeoutError
             return self.host.connect(address, timeout)
 
-        with self.defer_process(), patch.object(macos.socket, "create_connection", connect):
-            self.assert_poll_refused("granite endpoint state unknown")
+        with self.defer_process(), patch.object(macos.socket, "create_connection", connect), \
+                self.assertRaisesRegex(Refused, "readiness timeout: granite endpoint state unknown") as caught:
+            self.start_documents(timeout=1.25)
+        self.assertEqual(self.elapsed, 1.25)
+        self.assertEqual(budgets, [1, 0.75, 0.25])
+        self.assertIn("phase=acquisition observation=unavailable", str(caught.exception))
+        self.assertIn("endpoint=unknown", str(caught.exception))
+        self.assertEqual(self.host.changes, [("bootout", "ollama"), ("bootstrap", "granite"),
+                                             ("kickstart", "granite")])
+        self.assertEqual(self.journal.read(True)["last_transition_result"], "failed")
+
+    def test_unknown_before_pid_does_not_hide_reregistration(self):
+        def connect(address, timeout):
+            if (address[1] == self.settings["granite"]["port"]
+                    and self.host.changes[-1:] == [("kickstart", "granite")]):
+                self.host.jobs["ollama"] = None
+                raise TimeoutError
+            return self.host.connect(address, timeout)
+
+        with self.defer_process(), patch.object(macos.socket, "create_connection", connect), \
+                self.assertRaisesRegex(Refused, "another runtime"):
+            self.start_documents()
+        self.assertEqual(self.elapsed, 0)
+
+    def test_closing_only_generation_does_not_pin_next_poll(self):
+        # The first ps misses the process. The second sees it, but a later
+        # sample lacks command recognition before either socket query finds it.
+        self.host.endpoints["ollama"] = None
+
+        def run(argv, *args, **kwargs):
+            result = self.host.run(argv, *args, **kwargs)
+            if argv[0] == "/bin/ps" and self.host.changes[-1:] == [("kickstart", "ollama")]:
+                self.host.jobs["ollama"] = 41
+                if self.elapsed == 0.5:
+                    result.stdout = result.stdout.replace("ollama serve", "xpcproxy")
+            return result
+
+        def advance(seconds):
+            self.elapsed += seconds
+            if self.elapsed == 1:
+                self.host.endpoints.clear()
+
+        with self.defer_process(), patch.object(macos, "run", run), patch.object(self, "sleep", advance):
+            self.assertEqual(self.start_coding(), "coding verified")
+        self.assertEqual(self.elapsed, 1)
+        self.assertEqual(self.host.changes.count(("kickstart", "ollama")), 1)
+
+    def test_one_sided_listener_does_not_pin_child_on_confirmed_root(self):
+        self.host.endpoints["granite"] = None
+
+        def run(argv, *args, **kwargs):
+            result = self.host.run(argv, *args, **kwargs)
+            if self.elapsed == 0.5 and argv[-1].endswith("/healthz"):
+                # The opening port query alone saw the child listening.
+                self.host.endpoints["granite"] = None
+            return result
+
+        def advance(seconds):
+            self.elapsed += seconds
+            if self.elapsed == 0.5:
+                self.host.endpoints.clear()
+            elif self.elapsed == 1:
+                # The foreground launcher has exec'd the adapter on the same PID.
+                self.host.extra.update({51: (1, "python serve_granite.py"), 52: (1, "other")})
+                self.host.endpoints["granite"] = 51
+
+        with patch.object(macos, "run", run), patch.object(self, "sleep", advance):
+            self.assertEqual(self.start_documents(timeout=2), "documents verified")
+        self.assertEqual(self.elapsed, 1)
+        self.assertEqual(self.host.changes.count(("kickstart", "granite")), 1)
+
+    def test_confirmed_listener_replacement_is_fatal_on_same_root(self):
+        def replace():
+            self.host.extra[53] = (51, "python serve_granite.py")
+            self.host.endpoints["granite"] = 53
+
+        self.assert_poll_refused("listener ownership changed", replace)
 
     def test_configuration_drift_before_first_pid(self):
         with self.defer_process():

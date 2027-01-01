@@ -330,7 +330,9 @@ class Startup:
         first = self.before[self.target]
         if first.get("identity_matches") is False or first.get("configuration_matches") is False:
             raise Refused("Granite identity or configuration inconsistent during startup")
-        self.check_identity(first)
+        # Check each edge against confirmed pins. Opening evidence also guards
+        # against replacement during this probe, but stays local to the poll.
+        generation, listener = self.check_identity(first, self.generation, self.listener)
         # A listener can precede its entry in ps. A PID already seen outside a
         # known tree cannot become ours just because it is later reparented.
         foreign = set(first["unmanaged_pids"])
@@ -341,15 +343,12 @@ class Startup:
         self.after, _ = self.mac.ownership(self.deadline, errors, self.target, closing=True)
         self.check_sample(self.after, errors)
         last = self.after[self.target]
-        self.check_identity(last)
+        generation, listener = self.check_identity(last, generation, listener)
         if last["unmanaged_pids"] or foreign - last["owned"]:
             raise Refused(f"unmanaged {self.target} process or listener during startup")
         seen = set(first["listener_pids"] + last["listener_pids"])
         if seen and (not last["generation"] or seen - {pid for pid, _ in last["servers"]}):
             raise Refused(f"cannot safely acquire {self.target} process with unidentified listener")
-        if not self.generation and first["endpoint"] == "unknown":
-            self.kind = "unavailable"
-            raise Refused(f"{self.target} endpoint state unknown")
 
         if first["healthy"]:
             recheck_start(self.mac.layout, self.target)
@@ -363,30 +362,36 @@ class Startup:
             return "PID and port socket inspections disagree"
         if first["endpoint"] == "ready" and not first["listener_pids"]:
             return "ready without observed listener"
+        # Only a consistent ownership bracket can establish durable pins.
+        if generation:
+            self.generation, self.listener = generation, listener
+            self.phase = "readiness"
         self.kind = "unavailable"
+        if first["endpoint"] == "unknown":
+            return f"{self.target} endpoint state unknown"
         if not self.generation:
             return "waiting for running managed process"
         if not first["healthy"] or not last["ownership_verified"]:
             return "waiting for owned listener and readiness"
         return None
 
-    def check_identity(self, runtime):
+    def check_identity(self, runtime, expected, listener):
+        """Validate one edge and return provisional identities without pinning."""
         running = runtime["launchd_state"] == "running"
         generation = runtime["generation"] if running else None
-        if self.generation and generation != self.generation:
+        if expected and generation != expected:
             raise Refused(f"{self.target} exited or ownership changed during startup")
         if runtime["launchd_state"] not in STARTING_STATES:
             raise Refused(f"cannot safely acquire {self.target} process: unexpected registration state")
         if generation:
-            self.generation = generation
-            self.phase = "readiness"
-            if self.listener and self.listener not in runtime["servers"]:
+            if listener and listener not in runtime["servers"]:
                 raise Refused(f"{self.target} listener exited or ownership changed during startup")
             for server in runtime["servers"]:
                 if server[0] in runtime["listener_pids"]:
-                    if self.listener and self.listener != server:
+                    if listener and listener != server:
                         raise Refused(f"{self.target} listener ownership changed during startup")
-                    self.listener = server
+                    listener = server
+        return generation, listener
 
     def run(self):
         mac, target, deadline = self.mac, self.target, self.deadline
