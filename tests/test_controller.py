@@ -104,7 +104,7 @@ class SimulatedHost:
         if argv[0] == "/bin/launchctl":
             return result(*self.launchctl(*argv[1:]))
         if argv[0] == "/bin/ps":
-            return result(out="".join(f"{p} {parent} {cmd}\n"
+            return result(out="".join(f"{p} {parent} Mon Jan  1 12:00:00 2024 {cmd}\n"
                                       for p, (parent, cmd) in self.processes().items()))
         if argv[0] == "/usr/sbin/lsof":
             site = self.mac.layout.initial_site

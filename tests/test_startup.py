@@ -1,6 +1,7 @@
 """One authorized kickstart, with deterministic time and real discovery logic."""
 
 import json
+import os
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -41,6 +42,177 @@ class Startup(Fixture):
                 self.host.jobs[name] = None  # still registered, no visible PID
 
         return patch.object(self.mac, "change", delayed)
+
+    def start_coding(self, timeout=3):
+        self.host.jobs.clear()
+        return ctl.transition(self.mac, "coding", timeout=timeout)
+
+    def test_ollama_created_between_launchctl_and_ps(self):
+        def run(argv, *args, **kwargs):
+            result = self.host.run(argv, *args, **kwargs)
+            if (argv[1] == "print" and argv[-1].endswith(".ollama")
+                    and self.host.changes[-1:] == [("kickstart", "ollama")]):
+                self.host.jobs["ollama"] = 41
+            return result
+
+        with self.defer_process(), patch.object(macos, "run", run):
+            self.assertEqual(self.start_coding(), "coding verified")
+        self.assertEqual(self.elapsed, 0.5)
+        self.assertEqual(self.host.changes, [("bootstrap", "ollama"), ("kickstart", "ollama")])
+
+    def test_ollama_exec_and_http_ready_after_ps(self):
+        def run(argv, *args, **kwargs):
+            result = self.host.run(argv, *args, **kwargs)
+            if argv[0] == "/bin/ps" and self.host.jobs.get("ollama") and not self.elapsed:
+                self.host.extra.clear()
+            return result
+
+        def launch(action, name, deadline):
+            macos.Mac.change(self.mac, action, name, deadline)
+            if action == "kickstart":
+                self.host.extra.update({41: (1, "xpcproxy"), 42: (41, "other")})
+
+        with patch.object(self.mac, "change", launch), patch.object(macos, "run", run):
+            self.assertEqual(self.start_coding(), "coding verified")
+        self.assertEqual(self.elapsed, 0.5)
+        self.assertEqual(self.host.changes, [("bootstrap", "ollama"), ("kickstart", "ollama")])
+
+    def test_reregistration_during_http_invalidates_success(self):
+        def run(argv, *args, **kwargs):
+            result = self.host.run(argv, *args, **kwargs)
+            if argv[-1].endswith("/healthz"):
+                self.host.jobs["ollama"] = None
+            return result
+
+        with patch.object(macos, "run", run), self.assertRaisesRegex(Refused, "another runtime"):
+            self.start_documents()
+        self.assertEqual(self.elapsed, 0)
+
+    def test_listener_after_empty_process_table_needs_fresh_probe(self):
+        calls = []
+
+        def run(argv, *args, **kwargs):
+            result = self.host.run(argv, *args, **kwargs)
+            if argv[0] == "/bin/ps" and self.host.changes[-1:] == [("kickstart", "ollama")]:
+                self.host.jobs["ollama"] = 41
+            if argv[-1].endswith("/api/ps"):
+                calls.append(self.elapsed)
+            return result
+
+        with self.defer_process(), patch.object(macos, "run", run):
+            self.assertEqual(self.start_coding(), "coding verified")
+        self.assertEqual(calls, [0, 0.5])
+
+    def test_persistent_listener_race_expires_at_original_deadline(self):
+        probes = []
+        deadlines = set()
+
+        def run(argv, deadline=None, **kwargs):
+            result = self.host.run(argv, deadline, **kwargs)
+            if self.host.jobs.get("ollama"):
+                deadlines.add(deadline)
+                if argv[-1].endswith("/api/ps"):
+                    probes.append(self.elapsed)
+                    self.host.endpoints["ollama"] = None
+            return result
+
+        def advance(seconds):
+            self.elapsed += seconds
+            self.host.endpoints.clear()
+
+        with patch.object(macos, "run", run), patch.object(self, "sleep", advance), \
+                self.assertRaisesRegex(Refused, "readiness timeout") as caught:
+            self.start_coding(timeout=1.25)
+        self.assertEqual(probes, [0, 0.5, 1])
+        self.assertEqual(deadlines, {1.25})
+        self.assertEqual(self.elapsed, 1.25)
+        self.assertEqual(self.host.changes, [("bootstrap", "ollama"), ("kickstart", "ollama")])
+        message = str(caught.exception)
+        for field in ("listener_pids changed", "phase=readiness", "observation=inconsistent",
+                      "state=running pid=41 owner=managed", "listeners=[41] endpoint=ready",
+                      "listeners=[]", "elapsed=1.250s remaining=0.000s"):
+            self.assertIn(field, message)
+        for sensitive in ("private", "qwen4", "/local/bin", "--model"):
+            self.assertNotIn(sensitive, message)
+        self.assertEqual(self.journal.read(True)["error"], message)
+        self.assertEqual(len(self.journal.log.read_text().splitlines()), 2)
+
+    def test_conflict_during_ready_response(self):
+        def run(argv, *args, **kwargs):
+            result = self.host.run(argv, *args, **kwargs)
+            if argv[-1].endswith("/api/ps"):
+                self.host.jobs["granite"] = 51
+            return result
+
+        with patch.object(macos, "run", run), self.assertRaisesRegex(Refused, "another runtime"):
+            self.start_coding()
+        self.assertEqual(self.elapsed, 0)
+        self.assertEqual(self.host.changes, [("bootstrap", "ollama"), ("kickstart", "ollama")])
+
+    def test_foreign_listener_during_ready_response(self):
+        def run(argv, *args, **kwargs):
+            result = self.host.run(argv, *args, **kwargs)
+            if argv[-1].endswith("/healthz"):
+                self.host.endpoints["granite"] = 91
+                self.host.extra[91] = (1, "other --secret")
+            return result
+
+        with patch.object(macos, "run", run), self.assertRaisesRegex(Refused, "unmanaged") as caught:
+            self.start_documents()
+        self.assertEqual(self.elapsed, 0)
+        for field in ("observation=unsafe", "outgoing=ollama", "ollama(state=unloaded",
+                      "owner=unattributed", "listeners=[91]"):
+            self.assertIn(field, str(caught.exception))
+        self.assertNotIn("secret", str(caught.exception))
+
+    def test_same_pid_different_start_during_http(self):
+        ready = False
+
+        def run(argv, *args, **kwargs):
+            nonlocal ready
+            result = self.host.run(argv, *args, **kwargs)
+            if argv[-1].endswith("/api/ps"):
+                ready = True
+            if ready and argv[0] == "/bin/ps":
+                result.stdout = result.stdout.replace("12:00:00", "12:00:01")
+            return result
+
+        with patch.object(macos, "run", run), self.assertRaisesRegex(Refused, "ownership changed"):
+            self.start_coding()
+        self.assertEqual(self.elapsed, 0)
+
+    def test_runner_cannot_replace_server_with_same_pid(self):
+        def run(argv, *args, **kwargs):
+            result = self.host.run(argv, *args, **kwargs)
+            if argv[-1].endswith("/api/ps"):
+                self.host.extra[41] = (1, "ollama runner")
+            return result
+
+        with patch.object(macos, "run", run), self.assertRaisesRegex(Refused, "ownership changed"):
+            self.start_coding()
+        self.assertEqual(self.elapsed, 0)
+
+    def test_inspection_failure_in_closing_bracket(self):
+        def run(argv, *args, **kwargs):
+            result = self.host.run(argv, *args, **kwargs)
+            if argv[-1].endswith("/healthz"):
+                self.host.domain = False
+            return result
+
+        with patch.object(macos, "run", run), self.assertRaisesRegex(Refused, "cannot inspect") as caught:
+            self.start_documents()
+        self.assertEqual(self.elapsed, 0)
+        self.assertIn("observation=unavailable", str(caught.exception))
+
+    def test_reregistration_before_kickstart(self):
+        def change(action, name, deadline):
+            macos.Mac.change(self.mac, action, name, deadline)
+            if action == "bootstrap":
+                self.host.jobs["ollama"] = None
+
+        with patch.object(self.mac, "change", change), self.assertRaisesRegex(Refused, "another runtime"):
+            self.start_documents()
+        self.assertEqual(self.host.changes, [("bootout", "ollama"), ("bootstrap", "granite")])
 
     def test_acquire_after_registration_and_pre_exec_samples(self):
         def advance(seconds):
@@ -183,13 +355,15 @@ class Startup(Fixture):
         before = self.journal.log.read_bytes()
         self.host.endpoints.clear()
         report = ctl.status(self.mac)
-        self.assertEqual((report["schema_version"], report["controller_version"]), (1, "18.2e"))
+        self.assertEqual((report["schema_version"], report["controller_version"]), (1, "18.2f"))
         for key in ("requested_mode", "active_mode", "observed_mode"):
             self.assertEqual(report[key], "documents")
         self.assertTrue(report["controller_healthy"] and report["active_runtime_healthy"])
         self.assertFalse(report["healthy"])
         self.assertEqual(report["last_transition_result"], "failed")
-        self.assertEqual(report["error"], "granite readiness timeout")
+        self.assertIn("granite readiness timeout", report["error"])
+        self.assertIn("phase=readiness", report["error"])
+        failure = report["error"]
         self.assertEqual(ctl.transition(self.mac, "documents", dry_run=True), "record documents")
         self.assertEqual(self.journal.log.read_bytes(), before)
         self.assertEqual(ctl.transition(self.mac, "documents"), "documents verified")
@@ -200,7 +374,7 @@ class Startup(Fixture):
         self.assertTrue(self.journal.log.read_bytes().startswith(before))
         entries = [json.loads(line) for line in self.journal.log.read_text().splitlines()]
         self.assertEqual([e["event"] for e in entries], ["started", "failed", "started", "success"])
-        self.assertEqual(entries[1]["error"], "granite readiness timeout")
+        self.assertEqual(entries[1]["error"], failure)
 
     def test_late_healthy_observation_cannot_succeed(self):
         def run(argv, *args, **kwargs):
@@ -334,3 +508,11 @@ class ProbeBudget(unittest.TestCase):
             with self.assertRaisesRegex(Refused, "timed out"):
                 macos.probe("granite", ep, 10.5, None)
             self.assertEqual(tcp.call_count, 1)
+
+
+class NativeProcessTable(unittest.TestCase):
+    def test_start_time_and_command(self):
+        parent, command, started = macos.processes(None)[os.getpid()]
+        self.assertEqual(parent, os.getppid())
+        self.assertTrue(command)
+        self.assertEqual(len(started), 5)

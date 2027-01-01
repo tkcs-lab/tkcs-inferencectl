@@ -11,6 +11,29 @@
 - [ ] Install offline. Check both plists in `~/Library/LaunchAgents/` with `plutil`. Confirm that `granite.out.log` and `granite.err.log` sit alongside the original Ollama logs in their configured directories. Compare the backup to the original and the effective Ollama dictionaries excluding only `RunAtLoad` and `KeepAlive`. Check file permissions, stable Python path, offline cache reuse, no downloads and no new runtime. Repeat installation and verify no changes.
 - [ ] Verify that launchctl output, process names, ancestry and listening PIDs agree with the controller on this macOS release. Establish standby. Confirm JSON works with both services down and compare memory pressure and swap with native readings.
 
+## 18.2f repeated startup acceptance
+
+**Pending operator execution.** CI cannot certify the Mac Studio. Use the [replacement procedure](runbook.md#kh182f-controller-replacement-and-hardware-reacceptance) through healthy standby. Confirm version `18.2f`, schema 1, the approved site and both model references. Record the controller commit, OS, Ollama and MLX-VLM versions. Pause normal submissions for the entire exercise.
+
+Run each row by hand in order. Complete **at least three full rounds** for 18 successful first invocations. Each round returns to standby. Before each row verify the source mode, save its process tree including runners and record its listener PIDs. For each `--drained` row, independently verify completion of the whole workflow, including pending retries and tool calls or remaining pages. Stop if that cannot be confirmed.
+
+| From | To | One invocation | After verification |
+| --- | --- | --- | --- |
+| Standby | Coding | `time "$ctl" mode coding --timeout 300` | Synthetic coding request |
+| Coding | Documents | `time "$ctl" mode documents --drained --timeout 300` | Synthetic test page |
+| Documents | Coding | `time "$ctl" mode coding --drained --timeout 300` | Synthetic coding request |
+| Coding | Standby | `time "$ctl" mode standby --drained` | Verify full release |
+| Standby | Documents | `time "$ctl" mode documents --timeout 300` | Synthetic test page |
+| Documents | Standby | `time "$ctl" mode standby --drained` | Verify full release |
+
+For **each row**, keep a private record of the round, source and destination, UTC times, wall time, exit code and following evidence.
+
+1. Independently sample both services during handover. Inspect `launchctl print` for each GUI label locally and record only state, runs and PID. Compare `ps -axww -o pid=,ppid=,lstart=,command=` and `lsof -nP -iTCP:<port> -sTCP:LISTEN` on both configured ports. Confirm outgoing label unloaded, all old PIDs gone, socket gone and TCP refused before incoming service. Confirm no overlap or extra starts. Keep full commands, environments and logs private.
+2. Require exit 0 on the first invocation. Capture `"$ctl" status --json` privately and require `"$ctl" health` exit 0. Check matching requested, active and observed modes, idle transition, success, no error, no unmanaged or release PIDs, healthy controller and overall health. Confirm one managed healthy owner with the expected listener and ready endpoint in either active mode. Standby requires both endpoints closed and no owner. Compare new `current/transitions.jsonl` entries to the command and timestamps. Require one `started` followed by one `success`.
+3. For coding, use the approved OpenCode path with a synthetic prompt and check the response and expected model in `/api/ps`. For documents, check both Granite match flags, local and authorized client `/healthz`, expected `/v1/models` and an approved synthetic page through Knowledge Hub. Compare DocLang with the reference. Recheck PID stability and health after inference completes.
+
+**On any failure or unexpected activity**, stop the sequence and keep work paused. Do not retry, reconcile, switch, boot out or kill anything during evidence collection. Record stderr and the failed row. Take read-only status and health samples immediately and again after initialization has had time to settle. Compare both labels, process start times and parentage, listeners, endpoint states, journal events and private runtime logs with the failed sample. Share only sanitized metadata. Escalate unresolved ownership or release evidence to the operator. Later [explicit reconciliation](runbook.md#explicit-reconciliation) is a separate recovery decision and cannot turn a failed row into a pass.
+
 ## Exercise from the approved management host over SSH
 
 - [ ] **F03** From a dormant login registration, check the dry-run plan for removal and bootstrap. In a separate approved test session verify a stale dormant registration at the same path is replaced and the reviewed executable, working directory and environment take effect. Check failure to refresh prevents kickstart. Keep private launchctl output local.
