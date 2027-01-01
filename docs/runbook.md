@@ -175,6 +175,48 @@ Keep the controller installed. Use its matching checkout. No step selects a work
 2. From the checkout run `"$py" -E -s -B deploy.py uninstall`. Repetition is safe. The original Ollama plist and mode are restored, the verified Granite plist moves out of LaunchAgents into a private `rollback-*/` archive alongside the retired controller directory, and existing runtime logs, cache and staged assets remain intact. Preserve audit history and remove retired files under the site's retention policy. The lock stays in place. If drift is detected, compare the live configuration and backup privately before any manual restoration.
 3. Check `plutil -lint "$ollama"`. Check original login and restart behavior before restoring service. To explicitly restore previous Ollama service now, verify Granite is absent first, then `launchctl bootstrap "$domain" "$ollama"`. Check status with launchctl and the existing endpoint. Use `launchctl kickstart "$domain/name.tkcs.ollama"` only if dormant and a start is intended. For an upgrade, stay offline and install the new version before resuming work.
 
+## Change the Hub cache on the same Mac
+
+Use this offline procedure for an installed controller when the same approved portable release must be staged at the same path with a different `hub_cache`. Changing site.json in place would invalidate both the agent and local model metadata. Ordinary uninstall leaves approved releases in place, so use **retire-for-restage in place of uninstall** for this procedure. The command archives **all** local releases, including any previous selection and incomplete stages. It does not move weights or delete releases.
+
+1. Record the selected release, its independent manifest approval, previous selection, site and status. Retain the approved bundles and pins for both selections. Confirm no installer children or other users of the release tree. Keep the checkout, base Python, site inputs, bundles, logs and both cache locations outside the controller and release trees. Reserve space for fresh venvs alongside the archive. Prepare a private `new_site` file with only `hub_cache` changed. Verify the retained bundle before stopping anything.
+
+   ```sh
+   "$ctl" status --json
+   "$py" -E -s -B bundle.py verify "$package" "$pin"
+   ```
+
+2. Pause submissions, verify full workflow drain and keep the GUI session stable. Select standby and check that all recorded PIDs and sockets have been released.
+
+   ```sh
+   "$ctl" mode standby --drained
+   "$ctl" status --json
+   ```
+
+   Reconcile interruptions first. Unload only verified dormant registrations as in [controller removal](#remove-or-replace-the-controller). Verify both labels absent and both runtime trees and listeners gone. Do not log out or bootstrap the restored original Ollama agent during maintenance.
+
+3. Retire under the controller lock. Supply the currently selected portable bundle and its independent pin.
+
+   ```sh
+   "$py" -E -s -B deploy.py retire-for-restage "$package" "$pin" --drained
+   ```
+
+   Inspect the printed private rollback directory. Preserve `releases/` as evidence only, the retired manifest and site, original plist, Granite agent, journal and previous selection. Verify the original Ollama bytes and mode are restored. Confirm the permanent release root is absent. If the operation is interrupted, keep both jobs unloaded. If the release tree is still in place and the installation unchanged, recheck all gates before explicitly retrying. If already archived, verify its location and pins, then finish any outstanding controller removal with the ordinary uninstall command. Retain both archives if separate. Stop for manual review on any inconsistent state.
+
+4. Arrange the verified snapshot and blobs at the new cache location under the worker home. Use a site-approved offline relocation or an existing validated cache. Keep a way to restore the prior cache. Stage from the same package and pin with a fresh venv. Set `release` to the recorded selection.
+
+   ```sh
+   runtime="$releases/$release"
+   "$py" -E -s -B deploy.py stage "$package" "$pin" --site "$new_site"
+   "$py" -E -s -B deploy.py check-granite --granite-dir "$runtime" --site "$new_site"
+   "$py" -E -s -B deploy.py install --granite-dir "$runtime" --site "$new_site"
+   "$ctl" status --json
+   "$ctl" mode standby
+   "$ctl" health
+   ```
+
+5. Compare the selected manifest hash to the old pin, check the regenerated model.json path and repeat hardware acceptance before reopening work. The previous pointer remains in the archive. Stage the prior approved bundle separately from retained media for explicit activation if needed. Never run or transplant an archived venv. To reverse the relocation after installation, repeat the same checked retirement and fresh staging with the original site and restored cache. On failed staging follow the [incomplete stage procedure](#stage-offline-before-stopping-anything). If staging succeeded but install was interrupted, first finish that same installation offline. Never overwrite an approved directory.
+
 ## Endpoint maintenance and replacement Mac
 
 For an endpoint change, review both old and new addresses, ports, clients and network access. Preserve the prior site file and exact original plist. With the old address still local, drain, reach verified standby, unload both jobs and uninstall as above. Keep the GUI session stable to avoid original login triggers. Independently verify the old and new sockets are free. Only for an explicitly approved Ollama migration, have its owner change just OLLAMA_HOST in the restored plist and review the diff before installation. Repeat check and install with the new site and existing staged directory when the cache is unchanged. Verify status, actual bindings and acceptance before reopening traffic. To undo, repeat offline removal, restore the saved original plist and prior site and reinstall. Loss of the old address requires private manual reconciliation of processes, registrations and sockets before proceeding.
@@ -183,7 +225,7 @@ For disk loss, recreate worker, GUI login, trusted base Python, approved origina
 
 ## Future OliveTin / SSH contract
 
-Use a dedicated restricted key from the approved management host to the worker account, pinned host key, batch mode, no TTY, forwarding, user RC or shell access. A forced-command dispatcher must compare the **entire** `SSH_ORIGINAL_COMMAND` to literal allowed strings, then exec the installed absolute path with a fixed argv array. Reject everything else. Never run user text via a shell, eval or interpolated script. Keep deployment operations, including inventory, bundle, staging, activation, rollback, recovery, removal and `check-granite`, local to the administrator. Do not expose recovery, logs, arbitrary options or credentials.
+Use a dedicated restricted key from the approved management host to the worker account, pinned host key, batch mode, no TTY, forwarding, user RC or shell access. A forced-command dispatcher must compare the **entire** `SSH_ORIGINAL_COMMAND` to literal allowed strings, then exec the installed absolute path with a fixed argv array. Reject everything else. Never run user text via a shell, eval or interpolated script. Keep deployment operations, including inventory, bundle, staging, activation, rollback, recovery, retirement, removal and `check-granite`, local to the administrator. Do not expose recovery, logs, arbitrary options or credentials.
 
 - Show overall deployment health, controller safety, active runtime readiness and selected package validation separately using [status JSON v1](architecture.md#status-json-v1). Keep the deployment warning visible when coding is healthy and documents is unavailable. Use per-mode availability only to guide manual actions. Disable routine actions on unknown schema, missing evidence, stale status or controller failure. Refresh and dry-run before changing modes. Endpoint availability and the drain requirement never confirm drain.
 - Read-only allowlist includes `status --json` and `health`. Allow a separate literal `mode <selection> --dry-run` for each of the three known selections.

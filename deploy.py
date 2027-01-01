@@ -210,7 +210,30 @@ def install(mac, directory):
         write_file(path, managed, mode)
 
 
-def uninstall(mac):
+def retire_for_restage(mac, source, pin, drained):
+    """Retain all host-local releases as evidence before a fresh installation."""
+    layout = mac.layout
+    controller.no_pending(layout)
+    maintenance(mac, drained)
+    job = layout.plist("granite")
+    selected, _ = adapter.definition(job)
+    if pin != job["EnvironmentVariables"]["TKCS_RUNTIME_SHA256"]:
+        raise Refused("retained bundle must match the selected Granite pin")
+    adapter.trusted(layout.home, layout.releases)
+    for path in (source, Path(layout.site()["hub_cache"]), Path(sys.executable)):
+        if any(path.resolve().is_relative_to(root.resolve())
+               for root in (layout.releases, layout.current)):
+            raise Refused("keep bundle, cache and base Python outside the retired trees")
+    verified = bundle.verify(source, pin)
+    if verified != selected:
+        raise Refused("retained bundle differs from selected release")
+    bundle.check_python(verified["python"])
+    maintenance(mac, drained)
+    controller.Journal(layout).audit("standby", f"retire for restage {selected['release']} {pin}")
+    uninstall(mac, archive_releases=True)
+
+
+def uninstall(mac, *, archive_releases=False):
     layout = mac.layout
     current = layout.current
     if not current.exists():
@@ -231,6 +254,12 @@ def uninstall(mac):
     if retire_granite:
         layout.plist("granite")
     archive = Path(tempfile.mkdtemp(prefix="rollback-", dir=layout.root))
+    if archive_releases:
+        if not retire_granite:
+            raise Refused("cannot archive releases without the installed Granite agent")
+        # Rename first. An interruption leaves either the entire tree in place
+        # or a recoverable archive and a controller that cannot start Granite.
+        layout.releases.rename(archive / "releases")
     if retire_granite:
         granite_path.rename(archive / granite_path.name)
     write_file(path, original, manifest["mode"])
@@ -335,10 +364,14 @@ def main():
         add.add_argument("--granite-dir", type=Path, required=True)
         add.add_argument("--site", type=Path)
     commands.add_parser("uninstall")
-    add = commands.add_parser("stage", allow_abbrev=False)
-    add.add_argument("--site", type=Path)
-    add.add_argument("bundle", type=Path)
-    add.add_argument("sha256")
+    for action in ("stage", "retire-for-restage"):
+        add = commands.add_parser(action, allow_abbrev=False)
+        add.add_argument("bundle", type=Path)
+        add.add_argument("sha256")
+        if action == "stage":
+            add.add_argument("--site", type=Path)
+        else:
+            add.add_argument("--drained", action="store_true", required=True)
     for action in ("activate", "rollback", "recover-activation", "remove"):
         add = commands.add_parser(action, allow_abbrev=False)
         if action in ("activate", "remove"):
@@ -362,6 +395,8 @@ def main():
                 controller.no_pending(layout)
             if args.action == "stage":
                 print(stage(layout, args.bundle, args.sha256))
+            elif args.action == "retire-for-restage":
+                retire_for_restage(mac, args.bundle, args.sha256, args.drained)
             elif args.action == "check-granite":
                 candidate(layout, args.granite_dir)
                 print("Granite offline preflight passed")

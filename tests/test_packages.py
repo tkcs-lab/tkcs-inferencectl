@@ -7,6 +7,7 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import sys
 from unittest.mock import patch
 import venv
 from zipfile import ZipFile
@@ -191,6 +192,106 @@ class Packages(Fixture):
         inventory.write_text(json.dumps(data))
         with self.assertRaisesRegex(rm.Invalid, "inventory"):
             bundle.prepare(template, inventory, scripts, self.home / "bad", source / "wheels")
+
+    def test_retire_and_restage_same_artifact_with_relocated_cache(self):
+        source, pin = self.make_bundle()
+        self.install()
+        directory = deploy.stage(self.layout, source, pin)
+        deploy.activate(self.mac, directory.name, True)
+        controller.transition(self.mac, "standby")
+        previous_pin = rm.sha(self.granite / "runtime.json")
+        old_record = self.layout.installation()
+        model = (directory / "model.json").read_bytes()
+        old_agent = self.layout.agents["granite"].read_bytes()
+        weights = self.snapshot / "model.safetensors"
+        inode = weights.stat().st_ino
+        args = ["deploy.py", "retire-for-restage", str(source), pin, "--drained"]
+        with patch.object(deploy, "worker_home", return_value=self.home), patch.object(sys, "argv", args):
+            with self.layout.lock(), patch("sys.stderr"):
+                self.assertEqual(deploy.main(), 1)
+            self.assertTrue(directory.is_dir())
+            self.assertEqual(deploy.main(), 0)
+        self.assertFalse(self.layout.current.exists())
+        self.assertFalse(self.layout.releases.exists())
+        archive, = self.layout.root.glob("rollback-*")
+        self.assertEqual(rm.read_json(archive / "retired/manifest.json"), old_record)
+        self.assertEqual((archive / "name.tkcs.granite.plist").read_bytes(), old_agent)
+        self.assertEqual((archive / "releases" / directory.name / "model.json").read_bytes(), model)
+        previous = archive / "releases" / old_record["previous"]["release"]
+        self.assertEqual(rm.sha(previous / "runtime.json"), previous_pin)
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.assertEqual(weights.stat().st_ino, inode)
+        cache = self.cache.rename(self.home / "relocated hub")
+        self.settings["hub_cache"] = str(cache)
+        with self.layout.lock():
+            self.assertEqual(deploy.stage(self.layout, source, pin), directory)
+            deploy.candidate(self.layout, directory)
+            deploy.install(self.mac, directory)
+        self.assertEqual(rm.sha(directory / "runtime.json"), pin)
+        self.assertEqual((directory / "model.json").read_bytes(),
+                         granite.model_bytes(cache, rm.read_json(directory / "runtime.json")))
+        self.assertNotEqual((directory / "model.json").read_bytes(), model)
+        self.assertEqual((cache / weights.relative_to(self.cache)).stat().st_ino, inode)
+        self.assertIsNone(self.layout.installation()["previous"])
+        self.assertEqual(controller.status(self.mac)["active_mode"], "standby")
+        self.assertFalse(self.host.changes)
+
+    def test_retirement_requires_safe_maintenance_and_exact_bundle(self):
+        source, pin = self.make_bundle()
+        self.install()
+        directory = deploy.stage(self.layout, source, pin)
+        deploy.activate(self.mac, directory.name, True)
+        retire = deploy.retire_for_restage
+        with self.assertRaisesRegex(Refused, "drain"):
+            retire(self.mac, source, pin, False)
+        with self.assertRaisesRegex(Refused, "pin"):
+            retire(self.mac, source, "0" * 64, True)
+        self.layout.pending.touch()
+        with self.assertRaisesRegex(Refused, "activation"):
+            retire(self.mac, source, pin, True)
+        self.layout.pending.unlink()
+        self.host.jobs["ollama"] = 41
+        with self.assertRaisesRegex(Refused, "maintenance"):
+            retire(self.mac, source, pin, True)
+        self.host.jobs.clear()
+        self.host.endpoints["granite"] = 99
+        with self.assertRaisesRegex(Refused, "maintenance"):
+            retire(self.mac, source, pin, True)
+        self.host.endpoints.clear()
+        journal = controller.Journal(self.layout)
+        journal.record("standby", "failed", release_pids=[99])
+        with self.assertRaisesRegex(Refused, "transition"):
+            retire(self.mac, source, pin, True)
+        journal.record("standby", "success")
+        (source / "lock.json").write_text("{}")
+        with self.assertRaises(rm.Invalid):
+            retire(self.mac, source, pin, True)
+        self.assertTrue(directory.is_dir())
+        self.assertEqual(self.layout.installation()["selected"], directory.name)
+        self.assertFalse(list(self.layout.root.glob("rollback-*")))
+        self.assertFalse(self.host.changes)
+
+    def test_interruption_after_archiving_releases_preserves_evidence(self):
+        source, pin = self.make_bundle()
+        directory = deploy.stage(self.layout, source, pin)
+        deploy.install(self.mac, directory)
+        rename = Path.rename
+
+        def interrupt(path, target):
+            if path == self.layout.agents["granite"]:
+                raise InterruptedError
+            return rename(path, target)
+
+        with self.layout.lock(), patch.object(Path, "rename", interrupt), self.assertRaises(InterruptedError):
+            deploy.retire_for_restage(self.mac, source, pin, True)
+        with self.assertRaises(Refused):
+            controller.transition(self.mac, "documents")
+        with self.layout.lock():
+            deploy.uninstall(self.mac)
+        self.assertEqual(self.path.read_bytes(), self.original)
+        saved, = self.layout.root.glob("rollback-*/releases/candidate/runtime.json")
+        self.assertEqual(rm.sha(saved), pin)
+        self.assertFalse(self.host.changes)
 
     def test_fresh_stage_at_custom_cache(self):
         source, pin = self.make_bundle()
