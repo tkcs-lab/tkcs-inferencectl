@@ -8,15 +8,21 @@ import stat
 import subprocess
 import sys
 
-from runtime_manifest import Invalid, load, read_json, regular, release, require, sha
+from runtime_manifest import Invalid, load, regular, release, require, sha
 
 
 def releases(home):
     return home / "Library/Application Support/TKCS/granite/releases"
 
 
-def hub(home):
-    return home / ".cache/huggingface/hub"
+def snapshot_path(cache, m):
+    return cache / ("models--" + m["repo"].replace("/", "--")) / "snapshots" / m["revision"]
+
+
+def model_bytes(cache, m):
+    model, revision, mlx = identity(m)
+    return json.dumps(dict(repo=model, revision=revision, path=str(snapshot_path(cache, m)),
+                           mlx_vlm=mlx), sort_keys=True).encode()
 
 
 def trusted(home, path):
@@ -35,7 +41,8 @@ def definition(job):
         home = Path(env["HOME"])
         directory = Path(job["WorkingDirectory"])
         require(home.is_absolute() and directory == releases(home) / release(directory.name)
-                and env["HF_HUB_CACHE"] == str(hub(home))
+                and Path(env["HF_HUB_CACHE"]).is_relative_to(home)
+                and ".." not in Path(env["HF_HUB_CACHE"]).parts
                 and job["ProgramArguments"] == [str(directory / "start-model.sh")]
                 and env.get("HF_HUB_OFFLINE") == env.get("TRANSFORMERS_OFFLINE") == "1",
                 "unexpected Granite launcher or offline configuration")
@@ -63,16 +70,15 @@ def configured_snapshot(job, m):
         for name, digest in m["scripts"].items():
             if sha(regular(directory / name, 65536)) != digest:
                 raise Invalid(f"missing or changed Granite {name}")
-        info = read_json(regular(directory / "model.json", 65536), m["model_json_sha256"])
-        model, revision, mlx = identity(m)
-        if (info.get("repo") != model or info.get("revision") != revision
-                or info.get("mlx_vlm") != mlx or not aliases_match(info, model, revision, mlx)):
-            raise Invalid("unexpected Granite model.json identity")
-        snapshot = cache / ("models--" + model.replace("/", "--")) / "snapshots" / revision
+        metadata = regular(directory / "model.json", 65536)
+        require(metadata.read_bytes() == model_bytes(cache, m),
+                "unexpected Granite model.json identity or path")
+        snapshot = snapshot_path(cache, m)
         expected = Path(env["HOME"]).resolve() / snapshot.relative_to(env["HOME"])
-        if (info.get("path") != str(snapshot) or not snapshot.is_dir()
+        if (not snapshot.is_dir()
                 or snapshot.resolve(strict=True) != expected):
             raise Invalid("Granite model.json path does not match pinned cache snapshot")
+        trusted(Path(env["HOME"]), snapshot)
         return snapshot
     except (OSError, ValueError, RuntimeError) as exc:
         raise Invalid("unreadable Granite scripts, model.json or cache snapshot") from exc
@@ -145,7 +151,7 @@ def check_environment(job, m, pins):
         if not os.access(directory / ".venv/bin/python", os.X_OK):
             raise Invalid("Granite virtual environment Python is not executable")
         command = ('set -euo pipefail; source .venv/bin/activate; '
-                   'export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1; exec python -B -c "$1" "$2"')
+                   'export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1; exec python -I -B -c "$1" "$2"')
         host = sys.platform + "-" + platform.machine()
         result = subprocess.run(
             ["/usr/bin/env", "bash", "--noprofile", "--norc", "-c", command,

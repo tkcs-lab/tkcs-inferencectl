@@ -1,14 +1,16 @@
 # tkcs-inferencectl
 
-Manual control of the shared Mac Studio `tkcs-llm-1` (192.168.121.102). A one-shot Python CLI manages `name.tkcs.ollama.plist` and `name.tkcs.granite.plist` in the `worker` account’s `~/Library/LaunchAgents/`. Both jobs can register at login and stay dormant until explicitly selected. There is no controller service, scheduler, model download or automatic failover.
+Manual control of a shared Mac Studio. A one-shot Python CLI manages `name.tkcs.ollama.plist` and `name.tkcs.granite.plist` in the `worker` account’s `~/Library/LaunchAgents/`. Both jobs can register at login and stay dormant until explicitly selected. There is no controller service, scheduler, model download or automatic failover.
 
-| Requested mode | Ollama · 11434 | Granite-Docling · 8095 |
+| Requested mode | Ollama | Granite-Docling |
 | --- | --- | --- |
 | `coding` | serving | stopped |
 | `documents` | stopped | serving |
 | `standby` | stopped | stopped |
 
-**Deployment is a separate maintenance operation.** Follow the [KH16 staging and preflight procedure](docs/runbook.md#permanent-kh16-layout) before stopping Ollama. Granite uses a fresh, release-specific virtual environment under the worker's TKCS directory and the existing Hub cache. The [KH16 manifest input](manifests/kh16-r3.json) needs the owner's read-only Python inventory and reviewed wheels before a complete installation can be built. Only the separate bundle preparation command acquires dependencies. Leave R4/R4a undisturbed. No access to either TKCS host is needed to run the automated tests.
+The [initial release](manifests/granite-docling-v2-2b-r1.json) pins the [production adapter](runtime/serve_granite.py), [launcher](runtime/start-model.sh) and [70-package inventory](runtime/inventory.json). [Build offline from retained wheels](docs/runbook.md#production-build) with independent native CPython 3.15.3 on macOS arm64. Review and approve the resulting manifest separately before staging.
+
+[Set site endpoints and cache](docs/runbook.md#site-configuration) before offline staging. Each runtime binds an explicit local IPv4 address and distinct port. A fresh venv lives under `~/Library/Application Support/TKCS/granite/releases/<release>/`. Existing verified Hub assets stay in place.
 
 - [Installation, operations, recovery, rollback and restricted SSH contract](docs/runbook.md)
 - [Manifest schema, lock and trust model](docs/manifest.md)

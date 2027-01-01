@@ -2,6 +2,7 @@
 
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 import plistlib
@@ -20,8 +21,7 @@ import granite
 import runtime_manifest as rm
 
 
-HOST = "192.168.121.102"
-PORTS = {"ollama": 11434, "granite": 8095}
+RUNTIMES = ("ollama", "granite")
 LAUNCHCTL = "/bin/launchctl"
 
 
@@ -62,15 +62,59 @@ def write_file(path, data, mode=0o600, *, replace=True):
             Path(tmp.name).unlink(missing_ok=True)
 
 
+def validate_site(site, home):
+    if not isinstance(site, dict) or set(site) != {*RUNTIMES, "hub_cache"}:
+        raise Refused("missing or unexpected site settings")
+    cache = site["hub_cache"]
+    if (not isinstance(cache, str) or not Path(cache).is_relative_to(home)
+            or ".." in Path(cache).parts or Path(cache) == home
+            or str(Path(cache)) != cache or not cache.isprintable()):
+        raise Refused("use a canonical Hub cache path under the worker home")
+    for name in RUNTIMES:
+        ep = site[name]
+        if (not isinstance(ep, dict) or set(ep) != {"bind", "probe", "port"}
+                or type(ep["port"]) is not int or not 1 <= ep["port"] <= 65535
+                or not isinstance(ep["bind"], str) or ep["probe"] != ep["bind"]):
+            raise Refused(f"invalid or ambiguous {name} endpoint")
+        try:
+            ip = ipaddress.IPv4Address(ep["bind"])
+            if (str(ip) != ep["bind"] or ip.packed[0] == 0
+                    or ip.is_multicast or ip.is_reserved or ip.is_link_local):
+                raise ValueError
+        except ValueError:
+            raise Refused(f"expected a concrete IPv4 address for {name}") from None
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.bind((str(ip), 0))
+        except OSError:
+            raise Refused(f"{name} address is not local") from None
+    if site["ollama"]["port"] == site["granite"]["port"]:
+        raise Refused("runtime ports must be distinct")
+    return site
+
+
+def check_endpoint(job, name, site):
+    ep = site[name]
+    env = job.get("EnvironmentVariables", {})
+    if name == "ollama":
+        expected = {"OLLAMA_HOST": f"{ep['bind']}:{ep['port']}"}
+    else:
+        expected = {"TKCS_BIND": ep["bind"], "TKCS_PORT": str(ep["port"]),
+                    "HF_HUB_CACHE": site["hub_cache"]}
+    if not isinstance(env, dict) or not expected.items() <= env.items():
+        raise Refused(f"{name} LaunchAgent disagrees with site settings")
+
+
 class Layout:
-    def __init__(self, home):
+    def __init__(self, home, initial_site=None):
+        self.initial_site = initial_site
         self.home = home
         self.root = home / "Library/Application Support/TKCS/inferencectl"
         self.releases = granite.releases(home)
         self.pending = self.root / "activation.plist"
         self.current = self.root / "current"
         self.agents = {name: home / "Library/LaunchAgents" / f"name.tkcs.{name}.plist"
-                       for name in PORTS}
+                       for name in RUNTIMES}
 
     @contextmanager
     def lock(self, shared=False):
@@ -108,6 +152,19 @@ class Layout:
         except (rm.Invalid, KeyError, OSError):
             raise Refused("invalid installation record") from None
 
+    def site(self):
+        if not self.current.exists():
+            return validate_site(self.initial_site, self.home)
+        path = self.current / "site.json"
+        try:
+            check_private(path)
+            site = rm.read_json(path, self.installation()["site_sha256"])
+        except (OSError, KeyError, rm.Invalid):
+            raise Refused("missing or changed installed site configuration") from None
+        if self.initial_site is not None and site != self.initial_site:
+            raise Refused("site changes require offline replacement")
+        return validate_site(site, self.home)
+
     def plist(self, name):
         path = self.agents[name]
         try:
@@ -127,6 +184,7 @@ class Layout:
                 if (job["WorkingDirectory"] != str(self.releases / manifest["selected"])
                         or job["EnvironmentVariables"]["HOME"] != str(self.home)):
                     raise Refused("Granite selection disagrees with installed agent")
+            check_endpoint(job, name, self.site())
             return job
         except (OSError, ValueError, KeyError, TypeError, plistlib.InvalidFileException):
             raise Refused(f"missing or invalid {name} LaunchAgent") from None
@@ -198,22 +256,28 @@ def descendants(table, pid):
     return owned
 
 
-def listeners(port, deadline):
-    result = run(["/usr/sbin/lsof", "-nP", "-a", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"], deadline)
+def listeners(ep, deadline, pid=None):
+    port = ep["port"]
+    scope = ["-iTCP", f"-p{pid}"] if pid else [f"-iTCP:{port}"]
+    result = run(["/usr/sbin/lsof", "-nP", "-a", *scope, "-sTCP:LISTEN", "-Fpfn"], deadline)
     if result.returncode == 1 and not result.stdout and not result.stderr:
         return set()
-    pids = result.stdout.split()
-    if result.returncode or result.stderr or not pids or not all(p.isdigit() for p in pids):
-        raise Refused("cannot identify listening processes")
-    return set(map(int, pids))
+    # Exactly one process, one descriptor and one concrete numeric listener.
+    fields = result.stdout.splitlines()
+    if (result.returncode or result.stderr or len(fields) != 3
+            or not re.fullmatch(r"p[1-9][0-9]*", fields[0])
+            or not re.fullmatch(r"f[0-9]+", fields[1])
+            or fields[2] != f"n{ep['bind']}:{port}"):
+        raise Refused("unexpected or ambiguous listening socket")
+    return {int(fields[0][1:])}
 
 
-def probe(name, deadline, manifest):
+def probe(name, ep, deadline, manifest):
     """Only a refused TCP connection counts as closed. Never follow redirects."""
-    port = PORTS[name]
+    host, port = ep["probe"], ep["port"]
     timeout = 1 if deadline is None else min(1, max(0, deadline - time.monotonic()))
     try:
-        with socket.create_connection((HOST, port), timeout=timeout):
+        with socket.create_connection((host, port), timeout=timeout):
             pass
     except ConnectionRefusedError:
         return "closed", {}
@@ -223,7 +287,7 @@ def probe(name, deadline, manifest):
     route = "/api/ps" if name == "ollama" else "/healthz"
     response = run(["/usr/bin/curl", "-q", "--noproxy", "*", "--silent", "--max-time", "2",
                     "--max-filesize", "1048576", "--write-out", "\\n%{http_code}",
-                    f"http://{HOST}:{port}{route}"], deadline, timeout=3)
+                    f"http://{host}:{port}{route}"], deadline, timeout=3)
     body, _, code = response.stdout.rpartition("\n")
     if response.returncode == 28 or code in ("502", "503", "504"):
         return "unavailable", {}
@@ -285,7 +349,7 @@ class Mac:
     def observe(self, deadline=None, *, include_config=False):
         errors = []
         jobs = {}
-        for name in PORTS:
+        for name in RUNTIMES:
             try:
                 jobs[name] = self.job(name, deadline)
             except Refused as exc:
@@ -297,12 +361,10 @@ class Mac:
             errors.append(str(exc))
             table = {}
         try:
-            with socket.socket() as sock:
-                sock.bind((HOST, 0))
-            local = True
-        except OSError:
-            local = False
-            errors.append("inference IP is not local")
+            site = self.layout.site()
+        except Refused as exc:
+            site = None
+            errors.append(str(exc))
 
         # Only status needs the configured identity of a stopped Granite job.
         # A failed identity lookup can deny readiness, never erase PID evidence.
@@ -314,15 +376,22 @@ class Mac:
             except (Refused, granite.Invalid):
                 pass
         runtimes = {}
-        for name, port in PORTS.items():
+        for name in RUNTIMES:
+            ep = site[name] if site else {}
             state, pid = jobs[name]
             owned = descendants(table, pid)
             matched = {p for p, (_, cmd) in table.items() if PATTERNS[name].search(cmd)}
             listening, endpoint, details = set(), "unknown", {}
+            inspected = False
             try:
-                listening = listeners(port, deadline)
-                if local:
-                    endpoint, details = probe(name, deadline, manifest)
+                if site:
+                    # Also reject a server on another port. Exclude runner
+                    # children, which can legitimately use private IPC ports.
+                    if pid:
+                        listeners(ep, deadline, pid)
+                    listening = listeners(ep, deadline)
+                    inspected = True
+                    endpoint, details = probe(name, ep, deadline, manifest)
             except Refused as exc:
                 errors.append(f"{name}: {exc}")
             unmanaged = (matched | listening) - owned
@@ -330,14 +399,14 @@ class Mac:
             owned_listener = bool(listening & owned)
             # A full accept queue can time out even at TCP connect. Only an
             # independently verified live listener makes this an availability issue.
-            if (local and endpoint == "unknown" and state == "running" and managed
+            if (inspected and endpoint == "unknown" and state == "running" and managed
                     and owned_listener and not unmanaged):
                 endpoint = "unavailable"
             if endpoint == "unknown":
                 errors.append(f"{name} endpoint state unknown")
             active = bool(pid or matched or listening or endpoint not in ("closed", "unknown")
                           or state not in ("unloaded", "not running"))
-            verified = bool(state == "running" and managed and not unmanaged
+            verified = bool(inspected and state == "running" and managed and not unmanaged
                             and (endpoint == "closed" or owned_listener))
             if name == "granite":
                 details = {**granite.identity_fields(manifest), **details}
@@ -354,7 +423,8 @@ class Mac:
             runtime = dict(launchd_state=state, pid=pid, managed=managed,
                            ownership_verified=verified, process_pids=sorted(owned | matched),
                            listener_pids=sorted(listening), unmanaged_pids=sorted(unmanaged),
-                           endpoint=endpoint, port=port, active=active,
+                           endpoint=endpoint, port=ep.get("port"), active=active,
+                           bind=ep.get("bind"), probe=ep.get("probe"),
                            healthy=verified and endpoint == "ready", **details)
             runtimes[name] = runtime
         return runtimes, errors, set(table)

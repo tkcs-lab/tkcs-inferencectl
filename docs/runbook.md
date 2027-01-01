@@ -1,15 +1,10 @@
 # Mac Studio runbook
 
-## Before migration
+Use an approved revision with the [production source and inventory](manifest.md#initial-release-inputs). Independently approve the assembled runtime before staging.
 
-**Do not interrupt R4/R4a.** This is a future maintenance procedure for the administrator on `tkcs-llm-1`, not a command sequence to run during an experiment. Use the existing `worker` account throughout, without sudo. Keep diagnostic output private.
+## Before installation
 
-1. Confirm with the experiment owner that R4/R4a has completed and obtain a maintenance window. Identify the owners of upstream submissions on `tkcs-linux-1` (192.168.121.101). Agree how to pause OpenCode/TLD and Knowledge Hub work and how to verify whole-job completion. Preserve the current launch and rollback procedures.
-2. Check the Mac has a stable, absolute Python 3.9+ interpreter path without spaces and native `launchctl`, `ps`, `lsof`, `curl`, `tail` and `sysctl`. A worker graphical login is required for `gui/<uid>`. Keep that session logged in. Use SSH without a TTY for the steps below. Confirm the local address is 192.168.121.102.
-3. Review the existing plist **locally**, including settings that might be sensitive. Expect label `name.tkcs.ollama`, `/opt/homebrew/bin/ollama serve`, existing binding, model storage, persistent residency settings and absolute stdout/stderr paths. Check the log parent directories are worker-owned and not group/world writable. The supplied Ollama configuration uses `~/Library/Logs/tkcs-code/ollama.out.log` and `ollama.err.log`. Granite uses the same directories with `granite.out.log` and `granite.err.log`. Check the proposed log names and `~/Library/LaunchAgents/name.tkcs.granite.plist` are free before first install. The installer refuses to overwrite an existing Granite agent. Check startup overrides and other jobs (including Homebrew services, login items, other users and manual launchers). Resolve conflicting startup paths separately. Do not start a second Ollama.
-4. Review the existing KH16 environment and activation script locally. Preserve the experiment and the reviewed recognition settings. Check the [permanent layout](#permanent-kh16-layout) and run the offline preflight before stopping any service.
-
-Read-only checks on the Mac (the launchctl output may contain environment settings).
+Use the existing worker account without sudo. Agree a maintenance window, upstream pause, workflow drain and rollback plan. Keep all diagnostics private. Check the worker GUI domain, login items, other users and startup jobs. Preserve the existing Ollama binary, model storage, inference settings, environment and logs. Verify locally that the original reviewed plist has the expected absolute executable, exactly `ollama serve`, explicit `OLLAMA_HOST`, appropriate manual control and no competing launch mechanisms. Compare any live launchctl environment, PID and listener with that file. Resolve discrepancies before proceeding.
 
 ```sh
 id -un
@@ -21,91 +16,80 @@ launchctl print "$domain" >/dev/null
 launchctl print-disabled "$domain"
 launchctl print "$domain/name.tkcs.ollama"
 launchctl print "$domain/name.tkcs.granite"
-/usr/sbin/lsof -nP -iTCP:11434 -iTCP:8095 -sTCP:LISTEN
+/usr/sbin/lsof -nP -iTCP -sTCP:LISTEN
 ```
 
-A missing service is normal for an unloaded label. A missing domain or permission failure needs investigation.
+A missing service is normal for an unloaded label. Investigate missing domains and permission failures. Require worker-owned log directories without group/world write access. Granite uses `granite.out.log` and `granite.err.log` beside the corresponding Ollama logs. Check those names and the Granite plist are free on first install.
 
-## Permanent KH16 layout
+## Production build
 
-Use a private worker checkout and the same reviewed controller revision for all commands. Stop at any error. Keep R4/R4a undisturbed. These steps require an approved window even though staging and checks never stop jobs.
-
-### Collect the missing evidence
-
-The repository has six package pins and the reviewed launcher and adapter digests. It lacks the exact interpreter, transitive versions, original wheels and the script bodies. The [KH16 manifest input](../manifests/kh16-r3.json) cannot be installed by itself. From the checkout the owner's minimal read-only collection command is
+Use a private checkout on each host. Obtain `revision` (full approved Git commit) and `py` (stable absolute independent base Python path without whitespace) from the approval record and local runbook. Transfer the verified checkout privately to an offline target. Stop on any error.
 
 ```sh
-"$HOME/kh16-r3/mac/.venv/bin/python" -I -B inventory.py
-```
-
-This enumerates installed distributions including tooling, without importing the adapter or loading a model. As with any Python startup, use only a trusted environment. To capture the result and the three small inputs for the build machine, run once in a private shell
-
-```sh
-set -eu
 umask 077
-kh16="$HOME/kh16-r3/mac"
-inputs="$HOME/kh16-package-input"
-mkdir "$inputs"
-"$kh16/.venv/bin/python" -I -B inventory.py > "$inputs/inventory.json"
-cp "$kh16/start-model.sh" "$kh16/serve_granite.py" "$kh16/model.json" "$inputs/"
-```
-
-Inspect the output and compare the scripts, launcher environment and model metadata to the approved reference. Confirm a standard isolated CPython build, native arm64 and no external import paths, unrecorded local patches or editable packages. Duplicates and direct URL installations require separate provenance review. If any evidence is missing, stop. Keep the original experiment intact. No later step needs it.
-
-### Acquire and review wheels separately
-
-On an approved networked arm64 Mac with a compatible macOS version, transfer just the inputs privately. Use a permanent **base CPython** matching the collected major, minor and patch version with standard venv support and pip 22.3+ supporting `--python`. Use matching ABI and build options on both machines. Set `py` to the verified absolute path on each host. Check the printed interpreter and pip versions first. Do not start from an activated environment.
-
-```sh
-py="$(command -v python3)"
-"$py" -I -V
+git clone https://github.com/tkcs-lab/tkcs-inferencectl.git
+cd tkcs-inferencectl
+git checkout --detach "${revision:?}"
+test "$(git rev-parse HEAD)" = "$revision"
+"${py:?}" -I -V
 "$py" -I -m pip --version
-inputs="$HOME/kh16-package-input"
-package="$HOME/granite-kh16-r3-bundle"
-"$py" bundle.py prepare manifests/kh16-r3.json "$inputs/inventory.json" "$inputs" "$package"
 ```
 
-Only `prepare` contacts the default pip index. It downloads binary wheels for every exact inventory entry without resolving new versions. A missing compatible wheel, mismatched pin or incomplete inventory blocks the procedure. Investigate with the owner. Never use a partial directory, silently rebuild from source, substitute versions or install from a bare six-pin list. After failure use a fresh output directory.
+Use native darwin-arm64 CPython 3.15.3 with matching ABI, compatible macOS, venv and compatible pip supporting `--python` (22.3+). Use `-E -s -B` on checkout scripts with sibling imports. `-I` removes the script directory. The installed controller uses its own absolute isolated shebang and explicitly adds its private directory. Standalone inventory collection uses `-I -B`. Pip subprocesses remain isolated.
 
-Review `runtime.json`, `lock.json`, the three files and the wheel provenance, filenames, hashes and versions against the inventory and trusted upstream records. A newly downloaded wheel matching a version is not proof of the original bytes. Retain the approved bundle, inventory and base interpreter for future reconstruction. Record the SHA-256 printed on the last line independently in the change record after review. Transfer the bundle privately with no weights. Use that trusted value for `pin` on both hosts. Never derive approval from the transferred files alone.
+Set `wheels` to the retained wheel-only directory and `package` to a new private output path. Use only the committed scripts and complete inventory from the approved checkout. No existing runtime directory, virtual environment, local model metadata or weights are needed for packaging. The retained-wheel command runs offline.
 
 ```sh
-pin='REPLACE_WITH_APPROVED_RUNTIME_JSON_SHA256'
-"$py" bundle.py verify "$package" "$pin"
+release=granite-docling-v2-2b-r1
+"$py" -E -s -B bundle.py prepare "manifests/$release.json" runtime/inventory.json runtime "${package:?}" --wheels "${wheels:?}"
 ```
 
-### Stage offline before stopping anything
+Only for separate networked acquisition, omit `--wheels` to download exact binary wheels without dependency resolution. Never use a partial directory, source build or substitute. Verify all 70 filenames, versions, origins, compatible tags and hashes against retained evidence. Compare both scripts, inventory, lock, assets and runtime manifest against the review. Record the approved SHA-256 of runtime.json independently. Retain the checkout, base interpreter, complete bundle and approval evidence. Transfer the bundle privately without weights. Set `pin` from that independent record and `package` to the local bundle directory on each host.
 
-On the target use the same matching independent base CPython for staging. Verify base Python, pip, disk space and bundle as above. Keep the network disconnected from external package and model sources. The shared cache must already exist under the worker's home with the reviewed snapshot. Example KH16 metadata
+```sh
+"$py" -E -s -B bundle.py verify "$package" "${pin:?}"
+```
+
+## Site configuration
+
+Set `site` to a new private JSON file outside the checkout. Use mode 0600, worker ownership and no links. Replace documentation addresses and cache path with site values. All keys are required. Conventional ports have no implicit defaults.
 
 ```json
 {
-  "repo": "ibm-granite/granite-docling-v2-2b",
-  "path": "/Users/worker/.cache/huggingface/hub/models--ibm-granite--granite-docling-v2-2b/snapshots/1188de9c73d1944d15bbd03ea8691fffe9d1ac09",
-  "revision": "1188de9c73d1944d15bbd03ea8691fffe9d1ac09",
-  "mlx_vlm": "0.8.6"
+  "ollama": {"bind": "192.0.2.10", "probe": "192.0.2.10", "port": 11434},
+  "granite": {"bind": "127.0.0.1", "probe": "127.0.0.1", "port": 8095},
+  "hub_cache": "/Users/worker/.cache/huggingface/hub"
 }
 ```
 
+For shared Ethernet set both Granite address fields to the configured Ollama address. Separate local Ethernet addresses work too. Each concrete IPv4 listener serves only its own address, so that runtime's explicit probe must match its bind. Ports are distinct integers 1–65535. Ensure both are usable by worker. No wildcard, DNS, IPv6, URL, remote probe, proxy probe or shared port. Expect literal `IP:port` in Ollama's plist. An Ethernet listener exposes plaintext inference to reachable clients. Restrict access separately. Loopback can serve a separately managed authenticated proxy. No proxy or network controls are installed here.
+
+Use a canonical absolute Hub directory under the worker home with trusted directories and no redirected ancestors. Provision the approved snapshot and blobs independently before staging. See [manifest](manifest.md) for asset requirements. Keep outbound package and model access disabled during staging, install and startup.
+
+## Stage offline before stopping anything
+
 ```sh
+release=granite-docling-v2-2b-r1
 releases="$HOME/Library/Application Support/TKCS/granite/releases"
-runtime="$releases/kh16-r3"
-hub="$HOME/.cache/huggingface/hub"
-"$py" deploy.py stage "$package" "$pin"
-"$py" deploy.py check-granite --granite-dir "$runtime" --hub-cache "$hub"
+runtime="$releases/$release"
+"$py" -E -s -B deploy.py stage "$package" "$pin" --site "${site:?}"
+"$py" -E -s -B deploy.py check-granite --granite-dir "$runtime" --site "$site"
+"$runtime/.venv/bin/python" -I -B inventory.py
 ```
 
-Stage creates a private final directory, a fresh `.venv` there without seeded packages, and installs only hash-pinned local wheels with no index or dependency resolution. It runs pip check and the [offline preflight](architecture.md#kh16-preflight) before publishing `approved.json`. Check the resolved base interpreter, activation path, installed inventory and script hashes. Confirm the outgoing PID and service are unchanged. Stage and check take the writer lock. They import the reviewed Python dependencies and never run the adapter, register a job or generate a page. Budget disk, CPU and memory for this work.
+Compare the inventory and local model.json to the approved set, site and revision. Verify the outgoing PID is unchanged. Before first install all three operations (stage, check and install) require the same site input. After installation the private installed copy is authoritative. Omit `--site` on upgrades. A conflicting input is refused.
 
-On error keep the current service running. Check the pinned snapshot, blob links, metadata, versions, interpreter and imports. Fix the source and build a new release. Never edit a deployed release in place. If interrupted before approval, verify that no child installer remains. A partial release is ineligible for selection. Before first install a marked, incomplete release with no Granite agent can be removed with `"$py" deploy.py remove kh16-r3 --drained` after confirming no users of that directory. Otherwise use the maintenance cleanup procedure below. If even the marker is missing, inspect and quarantine the incomplete directory manually. Never move a venv for reuse.
+Stage creates a private final directory, a fresh `.venv` there without seeded packages, and installs only hash-pinned local wheels with no index or dependency resolution. It runs pip check and the [offline preflight](architecture.md#granite-preflight) before publishing `approved.json`. Check the resolved base interpreter, activation path, installed inventory and script hashes. Confirm the outgoing PID and service are unchanged. Stage and check take the writer lock. They import the reviewed Python dependencies and never run the adapter, register a job or generate a page. Budget disk, CPU and memory for this work.
+
+On error keep the current service running. Check the pinned snapshot, blob links, metadata, versions, interpreter and imports. Fix the source and build a new release. Never edit a deployed release in place. If interrupted before approval, verify that no child installer remains. A partial release is ineligible for selection. Before first install a marked, incomplete release with no Granite agent can be removed with `"$py" -E -s -B deploy.py remove "$release" --drained` after confirming no users of that directory. Otherwise use the maintenance cleanup procedure below. If even the marker is missing, inspect and quarantine the incomplete directory manually. Never move a venv for reuse.
 
 ## Install in the approved offline window
 
-1. Pause new submissions. Verify the entire outgoing workflow has finished with the operator. Record the previous active state, log paths and settings. Stop any experimental process through its existing owner-approved procedure only after experiment completion. For the verified existing Ollama job, **only after drain** and only if registered, explicitly run `launchctl bootout "$domain/name.tkcs.ollama"`. Check that both labels are absent, all relevant processes including runners have exited, and both ports are closed. Do not use blanket kill commands.
-2. From this checkout run the installer. Use a stable absolute Python without spaces outside the experiment or runtime release tree for the controller. Keep that interpreter installed.
+1. Pause new submissions. Verify the entire outgoing workflow has finished with the operator. Record the previous active state, log paths and settings. For the verified existing Ollama job, **only after drain** and only if registered, explicitly run `launchctl bootout "$domain/name.tkcs.ollama"`. Check that both labels are absent, all relevant processes including runners have exited, and both ports are closed. Do not use blanket kill commands.
+2. From this checkout run the installer. Use a stable absolute Python without spaces outside the runtime release tree for the controller. Keep that interpreter installed.
 
 ```sh
-"$py" deploy.py install --granite-dir "$runtime" --hub-cache "$hub"
+"$py" -E -s -B deploy.py install --granite-dir "$runtime" --site "$site"
 ```
 
 3. On success, verify the paths, effective settings and initial state. Each command below assumes the preceding check succeeded.
@@ -148,7 +132,7 @@ The private `current/transitions.jsonl` contains time, mode, event and sanitized
 ## Failure and interruption
 
 - **Granite health unavailable.** A page can occupy the adapter's single HTTP thread. Check `active_mode`, `ownership_verified` and the listener before interpreting readiness. Wait and sample again. Do not use this signal as an instruction to switch, restart or declare drain. Verify full conversion completion with the owner before any stop.
-- **Identity mismatch.** Keep traffic paused. Compare the configured and observed fields in `status --json`, the four fields in `model.json` and the actual Hub directory. The supplied adapter reports its configured identity. This does not certify the weights. If already running, follow the drain and standby procedure before correcting the deployment.
+- **Identity mismatch.** Keep traffic paused. Compare the configured and observed fields in `status --json`, the four fields in `model.json` and the actual Hub directory. The production adapter reports its configured identity. This does not certify the weights. If already running, follow the drain and standby procedure before correcting the deployment.
 - **Registration refresh failed.** Check the GUI domain, label, plist path, permissions and disabled overrides. Inspect both runtimes before retrying. Never kickstart a stale job by hand.
 - **Lock busy.** Wait for the invocation to finish and inspect status. Do not unlink the lock.
 - **Connection lost.** Reconnect and inspect. launchd jobs persist across SSH disconnect. A lost CLI may leave a transition interrupted. With the writer gone, inspect PIDs, ownership, ports and logs. Review `"$ctl" mode standby --dry-run`. If safe, explicitly reconcile with `"$ctl" mode standby --recover`, adding `--drained` only after verified drain if an active runtime must stop. Recovery also supports either active selection. It cannot bypass other safeguards.
@@ -169,31 +153,79 @@ The private `current/transitions.jsonl` contains time, mode, event and sanitized
 
 Keep the controller installed. Use its matching checkout. No step selects a workload automatically.
 
-1. Choose a new immutable release ID. Review the [manifest changes](manifest.md) and compatible adapter, scripts, inventory and cached snapshot. Prepare and independently approve the new bundle as above. Set `package`, `pin`, `py`, `hub`, `releases` and `ctl` for this session. Use the candidate's matching base interpreter for staging. While the existing owner is still available, run
+1. Choose a new immutable release ID. Review the [manifest changes](manifest.md) and compatible adapter, scripts, inventory and cached snapshot. Prepare and independently approve the new bundle as above. Set `package`, `pin`, `py`, `releases` and `ctl` for this session. Use the candidate's matching base interpreter for staging. While the existing owner is still available, run
 
    ```sh
-   next='kh16-r4'  # example only
-   "$py" bundle.py verify "$package" "$pin"
-   "$py" deploy.py stage "$package" "$pin"
-   "$py" deploy.py check-granite --granite-dir "$releases/$next" --hub-cache "$hub"
+   next='granite-docling-v2-2b-r2'  # example only
+   "$py" -E -s -B bundle.py verify "$package" "$pin"
+   "$py" -E -s -B deploy.py stage "$package" "$pin"
+   "$py" -E -s -B deploy.py check-granite --granite-dir "$releases/$next"
    "$ctl" status --json
    ```
 
    Verify the exact candidate appears in `granite_packages.staged`. For rollback use the release in `granite_packages.rollback` instead. Skip staging, run the same check on its retained directory, and compare the manifest hash to its approval record. **On failed validation do not stop the owner.**
 2. Pause submissions, verify full drain, then run `"$ctl" mode standby --drained`. Inspect status, PID evidence and listeners. Reconcile any interrupted mode transition first. Boot out only verified dormant registrations as described under controller removal below. Both labels must be unloaded. Keep traffic paused.
-3. For upgrade run `"$py" deploy.py activate "$next" --drained`. For explicit rollback run `"$py" deploy.py rollback --drained` instead. Each validates the candidate again and replaces only the Granite agent and selection record. The previously selected package is now the rollback target. Check `"$ctl" status --json`, plutil, selected manifest pin and rollback ID. Explicitly select documents for acceptance and check identity and reference pages. If unsuccessful, keep submissions paused and follow the same checked rollback procedure. No automatic fallback occurs.
-4. If interrupted, inspect status and `current/transitions.jsonl`. When `activation_pending` is true, keep both jobs unloaded, verify drain and run `"$py" deploy.py recover-activation --drained`. It reconciles the plist to the last committed installation record. Inspect the selection again before deciding whether to retry or roll back. Unknown edits require private manual reconciliation. Never clear a pending marker by hand.
-5. Keep approved build artifacts and the rollback package. To permanently delete a superseded or incomplete local release, verify retention approval, no installer children and the same drained, unloaded state. Run `"$py" deploy.py remove RELEASE --drained` with that exact ID. Selected and rollback packages are protected. Do not point the command at a filesystem path. The shared Hub cache and logs remain in place.
+3. For upgrade run `"$py" -E -s -B deploy.py activate "$next" --drained`. For explicit rollback run `"$py" -E -s -B deploy.py rollback --drained` instead. Each validates the candidate again and replaces only the Granite agent and selection record. The previously selected package is now the rollback target. Check `"$ctl" status --json`, plutil, selected manifest pin and rollback ID. Explicitly select documents for acceptance and check identity and reference pages. If unsuccessful, keep submissions paused and follow the same checked rollback procedure. No automatic fallback occurs.
+4. If interrupted, inspect status and `current/transitions.jsonl`. When `activation_pending` is true, keep both jobs unloaded, verify drain and run `"$py" -E -s -B deploy.py recover-activation --drained`. It reconciles the plist to the last committed installation record. Inspect the selection again before deciding whether to retry or roll back. Unknown edits require private manual reconciliation. Never clear a pending marker by hand.
+5. Keep approved build artifacts and the rollback package. To permanently delete a superseded or incomplete local release, verify retention approval, no installer children and the same drained, unloaded state. Run `"$py" -E -s -B deploy.py remove RELEASE --drained` with that exact ID. Selected and rollback packages are protected. Do not point the command at a filesystem path. The shared Hub cache and logs remain in place.
 
 ## Remove or replace the controller
 
 1. Pause submissions, drain and select standby. Confirm full release. If a dormant label is still registered after login or failed startup, inspect its exact path and inactive state first. Boot out only the verified dormant job, e.g. `launchctl bootout "$domain/name.tkcs.ollama"` or `launchctl bootout "$domain/name.tkcs.granite"`. Both labels must be absent.
-2. From the checkout run `python3 deploy.py uninstall`. Repetition is safe. The original Ollama plist and mode are restored, the verified Granite plist moves out of LaunchAgents into a private `rollback-*/` archive alongside the retired controller directory, and existing runtime logs, experiment, cache and staged assets remain intact. Preserve audit history and remove retired files under the site's retention policy. The lock stays in place. If drift is detected, compare the live configuration and backup privately before any manual restoration.
-3. Check `plutil -lint "$ollama"`. The supplied original has both launchd flags enabled, so expect Ollama to start on the next login. To explicitly restore previous Ollama service now, verify Granite is absent first, then `launchctl bootstrap "$domain" "$ollama"`. Check status with launchctl and the existing endpoint. Use `launchctl kickstart "$domain/name.tkcs.ollama"` only if dormant and a start is intended. To return to the experiment instead, keep Ollama stopped and account for its original login behavior. For an upgrade, stay offline and install the new version before resuming work.
+2. From the checkout run `"$py" -E -s -B deploy.py uninstall`. Repetition is safe. The original Ollama plist and mode are restored, the verified Granite plist moves out of LaunchAgents into a private `rollback-*/` archive alongside the retired controller directory, and existing runtime logs, cache and staged assets remain intact. Preserve audit history and remove retired files under the site's retention policy. The lock stays in place. If drift is detected, compare the live configuration and backup privately before any manual restoration.
+3. Check `plutil -lint "$ollama"`. Check original login and restart behavior before restoring service. To explicitly restore previous Ollama service now, verify Granite is absent first, then `launchctl bootstrap "$domain" "$ollama"`. Check status with launchctl and the existing endpoint. Use `launchctl kickstart "$domain/name.tkcs.ollama"` only if dormant and a start is intended. For an upgrade, stay offline and install the new version before resuming work.
+
+## Change the Hub cache on the same Mac
+
+Use this offline procedure for an installed controller when the same approved portable release must be staged at the same path with a different `hub_cache`. Changing site.json in place would invalidate both the agent and local model metadata. Ordinary uninstall leaves approved releases in place, so use **retire-for-restage in place of uninstall** for this procedure. The command archives **all** local releases, including any previous selection and incomplete stages. It does not move weights or delete releases.
+
+1. Record the selected release, its independent manifest approval, previous selection, site and status. Retain the approved bundles and pins for both selections. Confirm no installer children or other users of the release tree. Keep the checkout, base Python, site inputs, bundles, logs and both cache locations outside the controller and release trees. Reserve space for fresh venvs alongside the archive. Prepare a private `new_site` file with only `hub_cache` changed. Verify the retained bundle before stopping anything.
+
+   ```sh
+   "$ctl" status --json
+   "$py" -E -s -B bundle.py verify "$package" "$pin"
+   ```
+
+2. Pause submissions, verify full workflow drain and keep the GUI session stable. Select standby and check that all recorded PIDs and sockets have been released.
+
+   ```sh
+   "$ctl" mode standby --drained
+   "$ctl" status --json
+   ```
+
+   Reconcile interruptions first. Unload only verified dormant registrations as in [controller removal](#remove-or-replace-the-controller). Verify both labels absent and both runtime trees and listeners gone. Do not log out or bootstrap the restored original Ollama agent during maintenance.
+
+3. Retire under the controller lock. Supply the currently selected portable bundle and its independent pin.
+
+   ```sh
+   "$py" -E -s -B deploy.py retire-for-restage "$package" "$pin" --drained
+   ```
+
+   Inspect the printed private rollback directory. Preserve `releases/` as evidence only, the retired manifest and site, original plist, Granite agent, journal and previous selection. Verify the original Ollama bytes and mode are restored. Confirm the permanent release root is absent. If the operation is interrupted, keep both jobs unloaded. If the release tree is still in place and the installation unchanged, recheck all gates before explicitly retrying. If already archived, verify its location and pins, then finish any outstanding controller removal with the ordinary uninstall command. Retain both archives if separate. Stop for manual review on any inconsistent state.
+
+4. Arrange the verified snapshot and blobs at the new cache location under the worker home. Use a site-approved offline relocation or an existing validated cache. Keep a way to restore the prior cache. Stage from the same package and pin with a fresh venv. Set `release` to the recorded selection.
+
+   ```sh
+   runtime="$releases/$release"
+   "$py" -E -s -B deploy.py stage "$package" "$pin" --site "$new_site"
+   "$py" -E -s -B deploy.py check-granite --granite-dir "$runtime" --site "$new_site"
+   "$py" -E -s -B deploy.py install --granite-dir "$runtime" --site "$new_site"
+   "$ctl" status --json
+   "$ctl" mode standby
+   "$ctl" health
+   ```
+
+5. Compare the selected manifest hash to the old pin, check the regenerated model.json path and repeat hardware acceptance before reopening work. The previous pointer remains in the archive. Stage the prior approved bundle separately from retained media for explicit activation if needed. Never run or transplant an archived venv. To reverse the relocation after installation, repeat the same checked retirement and fresh staging with the original site and restored cache. On failed staging follow the [incomplete stage procedure](#stage-offline-before-stopping-anything). If staging succeeded but install was interrupted, first finish that same installation offline. Never overwrite an approved directory.
+
+## Endpoint maintenance and replacement Mac
+
+For an endpoint change, review both old and new addresses, ports, clients and network access. Preserve the prior site file and exact original plist. With the old address still local, drain, reach verified standby, unload both jobs and uninstall as above. Keep the GUI session stable to avoid original login triggers. Independently verify the old and new sockets are free. Only for an explicitly approved Ollama migration, have its owner change just OLLAMA_HOST in the restored plist and review the diff before installation. Repeat check and install with the new site and existing staged directory when the cache is unchanged. Verify status, actual bindings and acceptance before reopening traffic. To undo, repeat offline removal, restore the saved original plist and prior site and reinstall. Loss of the old address requires private manual reconciliation of processes, registrations and sockets before proceeding.
+
+For disk loss, recreate worker, GUI login, trusted base Python, approved original Ollama installation, model storage and logs with both jobs unloaded. Restore the separately retained snapshot and blobs under the new home. Obtain the approved checkout and bundle, verify against the independent pin, create a fresh site file and repeat staging, installation and acceptance. Rebuild from retained wheels if necessary and independently approve any changed bytes. Never copy a venv, old state journal or local metadata to a new host. Restage retained rollback candidates and verify their pins before explicit activation. A new installation has no previous selection until an activation commits.
 
 ## Future OliveTin / SSH contract
 
-Use a dedicated restricted key from `192.168.121.101` to `worker@192.168.121.102`, pinned host key, batch mode, no TTY, forwarding, user RC or shell access. A forced-command dispatcher must compare the **entire** `SSH_ORIGINAL_COMMAND` to literal allowed strings, then exec the installed absolute path with a fixed argv array. Reject everything else. Never run user text via a shell, eval or interpolated script. Keep deployment operations, including inventory, bundle, staging, activation, rollback, recovery, removal and `check-granite`, local to the administrator. Do not expose recovery, logs, arbitrary options or credentials.
+Use a dedicated restricted key from the approved management host to the worker account, pinned host key, batch mode, no TTY, forwarding, user RC or shell access. A forced-command dispatcher must compare the **entire** `SSH_ORIGINAL_COMMAND` to literal allowed strings, then exec the installed absolute path with a fixed argv array. Reject everything else. Never run user text via a shell, eval or interpolated script. Keep deployment operations, including inventory, bundle, staging, activation, rollback, recovery, retirement, removal and `check-granite`, local to the administrator. Do not expose recovery, logs, arbitrary options or credentials.
 
 - Show overall deployment health, controller safety, active runtime readiness and selected package validation separately using [status JSON v1](architecture.md#status-json-v1). Keep the deployment warning visible when coding is healthy and documents is unavailable. Use per-mode availability only to guide manual actions. Disable routine actions on unknown schema, missing evidence, stale status or controller failure. Refresh and dry-run before changing modes. Endpoint availability and the drain requirement never confirm drain.
 - Read-only allowlist includes `status --json` and `health`. Allow a separate literal `mode <selection> --dry-run` for each of the three known selections.

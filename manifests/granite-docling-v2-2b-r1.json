@@ -1,10 +1,10 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "runtime": "granite",
-  "release": "kh16-r3",
+  "release": "granite-docling-v2-2b-r1",
   "platform": "darwin-arm64",
   "implementation": "cpython",
-  "python": null,
+  "python": "3.15.3",
   "lock_sha256": null,
   "required": {
     "mlx": "0.33.0",
@@ -15,10 +15,9 @@
     "safetensors": "0.8.0"
   },
   "scripts": {
-    "start-model.sh": "6e4b95affe41f676aae12955712f69f1055c4f3075ab5f53c08e1ae1a6eb7bf7",
-    "serve_granite.py": "258c36f6ba4bc1c554c65a499684aa2e9f70f35678b8d1bd27f8a3b4da5bc886"
+    "start-model.sh": "1aae22f40f63f86cbaea30b30064c00e48eb990984fe7028d092a680895db8fb",
+    "serve_granite.py": "9994819ef0bdaf5e350cf44b79b592398f51d1cfcf43743538b4ec0e5d425927"
   },
-  "model_json_sha256": null,
   "repo": "ibm-granite/granite-docling-v2-2b",
   "revision": "1188de9c73d1944d15bbd03ea8691fffe9d1ac09",
   "assets": {
@@ -50,5 +49,6 @@
   "cache": "worker-hf-hub-v1",
   "health": "granite-healthz-v1",
   "parameters": "adapter-defined-v1",
-  "ownership": "exclusive-gpu"
+  "ownership": "exclusive-gpu",
+  "inventory_sha256": "b36d26a7ebffab11d05fc632ef883c8070b5c0fc152fe90eabe8ca8ef82e2825"
 }

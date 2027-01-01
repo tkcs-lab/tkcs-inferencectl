@@ -89,23 +89,23 @@ REQUIRED_ASSETS = {"chat_template.jinja", "config.json", "generation_config.json
                    "tokenizer.json", "tokenizer_config.json"}
 
 
-def schema(data, fields):
+def schema(data, fields, version=1):
     require(isinstance(data, dict) and set(data) == set(fields) | {"schema_version"}
-            and type(data["schema_version"]) is int and data["schema_version"] == 1,
+            and type(data["schema_version"]) is int and data["schema_version"] == version,
             "unsupported or malformed Granite schema")
 
 
 def validate(m, template=False):
     schema(m, set(POLICY) | {"release", "python", "lock_sha256", "required", "scripts",
-                             "model_json_sha256", "repo", "revision", "assets"})
+                             "inventory_sha256", "repo", "revision", "assets"}, version=2)
     require(all(m[k] == v for k, v in POLICY.items()), "unsupported Granite policy")
     release(m["release"])
+    require(matches(r"3\.[0-9]+\.[0-9]+", m["python"]))
+    digest(m["inventory_sha256"])
     if template:
-        require(all(m[k] is None for k in ("python", "lock_sha256", "model_json_sha256")))
+        require(m["lock_sha256"] is None)
     else:
-        require(matches(r"3\.[0-9]+\.[0-9]+", m["python"]))
         digest(m["lock_sha256"])
-        digest(m["model_json_sha256"])
     check_pins(m["required"])
     require(IMPORTS <= m["required"].keys())
     require(isinstance(m["scripts"], dict) and set(m["scripts"]) == SCRIPTS)
@@ -130,6 +130,10 @@ def wheel_name(filename):
     return re.sub(r"[._]+", "-", filename.split("-")[0].lower())
 
 
+def inventory_digest(packages):
+    return hashlib.sha256(json.dumps(packages, sort_keys=True).encode()).hexdigest()
+
+
 def check_lock(lock, manifest):
     schema(lock, {"wheels"})
     wheels = lock["wheels"]
@@ -148,6 +152,7 @@ def check_lock(lock, manifest):
         pins[name] = item["version"]
     check_pins(pins)
     require(manifest["required"].items() <= pins.items(), "lock conflicts with required pins")
+    require(inventory_digest(pins) == manifest["inventory_sha256"], "lock differs from approved inventory")
     return pins
 
 

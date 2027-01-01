@@ -28,25 +28,30 @@ def check_python(version):
                "run with the matching independent base CPython")
 
 
-def prepare(template, inventory, scripts, output):
+def prepare(template, inventory, scripts, output, retained=None):
     m = rm.read_json(template)
     rm.validate(m, template=True)
     data = rm.read_json(inventory)
     rm.require(set(data) == {"platform", "implementation", "python", "packages"}
                and data["platform"] == m["platform"] == rm.host()
-               and data["implementation"] == m["implementation"])
+               and data["implementation"] == m["implementation"] and data["python"] == m["python"])
     check_python(data["python"])
     pins = data["packages"]
     rm.check_pins(pins)
+    rm.require(rm.inventory_digest(pins) == m["inventory_sha256"], "unapproved inventory")
     rm.require(m["required"].items() <= pins.items(), "inventory conflicts with required pins")
     output.mkdir(mode=0o700)
-    for name in (*m["scripts"], "model.json"):
+    for name in m["scripts"]:
         shutil.copyfile(rm.regular(scripts / name, 65536), output / name)
     check_scripts(output, m)
     wheels = output / "wheels"
     wheels.mkdir()
-    pip("download", "--only-binary=:all:", "--no-deps", "--dest", str(wheels),
-        *(f"{name}=={version}" for name, version in sorted(pins.items())))
+    if retained is None:
+        pip("download", "--only-binary=:all:", "--no-deps", "--dest", str(wheels),
+            *(f"{name}=={version}" for name, version in sorted(pins.items())))
+    else:
+        for path in retained.iterdir():
+            shutil.copyfile(rm.regular(path), wheels / path.name)
     locked = {}
     for path in sorted(wheels.iterdir()):
         name = rm.wheel_name(path.name)
@@ -55,8 +60,7 @@ def prepare(template, inventory, scripts, output):
     rm.require(locked.keys() == pins.keys(), "missing wheel")
     lock = output / "lock.json"
     lock.write_text(json.dumps(dict(schema_version=1, wheels=locked), indent=2) + "\n")
-    m.update(python=data["python"], lock_sha256=rm.sha(lock),
-             model_json_sha256=rm.sha(output / "model.json"))
+    m["lock_sha256"] = rm.sha(lock)
     manifest = output / "runtime.json"
     manifest.write_text(json.dumps(m, indent=2) + "\n")
     pin = rm.sha(manifest)
@@ -73,7 +77,8 @@ def check_scripts(directory, m):
 def verify(directory, pin):
     m, _ = rm.load(directory, pin)
     check_scripts(directory, m)
-    rm.read_json(directory / "model.json", m["model_json_sha256"])
+    rm.require({p.name for p in directory.iterdir()} ==
+               {*m["scripts"], "runtime.json", "lock.json", "wheels"}, "unexpected bundle contents")
     wheels = directory / "wheels"
     locked = rm.read_json(directory / "lock.json", m["lock_sha256"])["wheels"]
     rm.require(not wheels.is_symlink() and wheels.is_dir()
@@ -110,6 +115,7 @@ def main():
     make = commands.add_parser("prepare")
     for name in ("template", "inventory", "scripts", "output"):
         make.add_argument(name, type=Path)
+    make.add_argument("--wheels", type=Path)
     check = commands.add_parser("verify")
     check.add_argument("directory", type=Path)
     check.add_argument("sha256")
@@ -117,7 +123,7 @@ def main():
     os.umask(0o077)
     try:
         if args.action == "prepare":
-            print(prepare(args.template, args.inventory, args.scripts, args.output))
+            print(prepare(args.template, args.inventory, args.scripts, args.output, args.wheels))
         else:
             print(verify(args.directory, args.sha256)["release"], "bundle verified")
     except (rm.Invalid, OSError, subprocess.CalledProcessError) as exc:

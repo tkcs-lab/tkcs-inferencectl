@@ -7,6 +7,7 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import sys
 from unittest.mock import patch
 import venv
 from zipfile import ZipFile
@@ -14,9 +15,10 @@ from zipfile import ZipFile
 import bundle
 import controller
 import deploy
+import granite
 from macos import Refused
 import runtime_manifest as rm
-from tests import kh16_fixture as fixture
+from tests import runtime_fixture as fixture
 from tests.test_controller import Fixture
 
 
@@ -41,6 +43,7 @@ class Packages(Fixture):
 
     def test_closed_schema_and_non_installable_template(self):
         template = rm.read_json(fixture.TEMPLATE)
+        template.update(scripts=self.m["scripts"], inventory_sha256=self.m["inventory_sha256"])
         rm.validate(template, template=True)
         with self.assertRaises(rm.Invalid):
             rm.validate(template)
@@ -49,7 +52,7 @@ class Packages(Fixture):
             del bad[key]
             with self.subTest(key=key), self.assertRaises(rm.Invalid):
                 rm.validate(bad)
-        for change in (dict(schema_version=True), dict(schema_version=2), dict(runtime="ollama"),
+        for change in (dict(schema_version=True), dict(schema_version=1), dict(runtime="ollama"),
                        dict(release="../other"), dict(release="a/b"), dict(health="https://remote"),
                        dict(platform="linux-x86_64"), dict(repo="a/.."), dict(repo="org/../../r"),
                        dict(revision="main"), dict(ownership="shared"), dict(cache="/tmp"),
@@ -73,7 +76,6 @@ class Packages(Fixture):
         path = self.granite / "model.json"
         for field in ("model", "model_id", "repo_id", "model_revision", "mlx_vlm_version"):
             path.write_text(json.dumps({**self.info, field: "conflict"}))
-            self.m["model_json_sha256"] = rm.sha(path)
             fixture.approve(self.granite, self.m)
             with self.subTest(field=field), self.assertRaisesRegex(Refused, "identity"):
                 deploy.candidate(self.layout, self.granite)
@@ -137,7 +139,7 @@ class Packages(Fixture):
             path.unlink()
             renamed.rename(path)
         with self.assertRaises((Refused, rm.Invalid)):
-            deploy.candidate(self.layout, self.home / "kh16-r3")
+            deploy.candidate(self.layout, self.home / "granite-docling-v2-2b-r1")
         self.assertFalse(self.host.changes)
 
     def make_bundle(self, omit_dependency=False):
@@ -157,8 +159,8 @@ class Packages(Fixture):
                       "Requires-Dist: transitive-lib==1.2.3\n" if name == "mlx" else "")
 
         config = self.home / "template.json"
-        config.write_text(json.dumps(dict(self.m, release="candidate", python=None,
-                                          lock_sha256=None, model_json_sha256=None)))
+        config.write_text(json.dumps(dict(self.m, release="candidate",
+                                          lock_sha256=None, inventory_sha256=rm.inventory_digest(pins))))
         inventory = self.home / "inventory.json"
         inventory.write_text(json.dumps(dict(platform="darwin-arm64", implementation="cpython",
                                              python=platform.python_version(), packages=pins)))
@@ -166,6 +168,143 @@ class Packages(Fixture):
         with patch.object(bundle, "pip", download):
             pin = bundle.prepare(config, inventory, self.granite, output)
         return output, pin
+
+    def test_retained_wheels_rebuild_same_portable_bundle(self):
+        source, pin = self.make_bundle()
+        rebuilt = self.home / "rebuilt"
+        template = self.home / "template.json"
+        inventory = self.home / "inventory.json"
+        # Only the two reviewed scripts are build inputs, even on a different host.
+        scripts = self.home / "runtime"
+        scripts.mkdir()
+        for name in fixture.SCRIPTS:
+            shutil.copyfile(source / name, scripts / name)
+        with patch.object(bundle, "pip", side_effect=AssertionError("unexpected acquisition")):
+            self.assertEqual(bundle.prepare(template, inventory, scripts, rebuilt,
+                                            source / "wheels"), pin)
+        m = bundle.verify(rebuilt, pin)
+        self.assertFalse((rebuilt / "model.json").exists())
+        self.assertNotIn(str(self.home), (rebuilt / "runtime.json").read_text())
+        other = self.home / "other hub"
+        self.assertNotEqual(granite.model_bytes(other, m), granite.model_bytes(self.cache, m))
+        data = rm.read_json(inventory)
+        del data["packages"]["transitive-lib"]
+        inventory.write_text(json.dumps(data))
+        with self.assertRaisesRegex(rm.Invalid, "inventory"):
+            bundle.prepare(template, inventory, scripts, self.home / "bad", source / "wheels")
+
+    def test_retire_and_restage_same_artifact_with_relocated_cache(self):
+        source, pin = self.make_bundle()
+        self.install()
+        directory = deploy.stage(self.layout, source, pin)
+        deploy.activate(self.mac, directory.name, True)
+        controller.transition(self.mac, "standby")
+        previous_pin = rm.sha(self.granite / "runtime.json")
+        old_record = self.layout.installation()
+        model = (directory / "model.json").read_bytes()
+        old_agent = self.layout.agents["granite"].read_bytes()
+        weights = self.snapshot / "model.safetensors"
+        inode = weights.stat().st_ino
+        args = ["deploy.py", "retire-for-restage", str(source), pin, "--drained"]
+        with patch.object(deploy, "worker_home", return_value=self.home), patch.object(sys, "argv", args):
+            with self.layout.lock(), patch("sys.stderr"):
+                self.assertEqual(deploy.main(), 1)
+            self.assertTrue(directory.is_dir())
+            self.assertEqual(deploy.main(), 0)
+        self.assertFalse(self.layout.current.exists())
+        self.assertFalse(self.layout.releases.exists())
+        archive, = self.layout.root.glob("rollback-*")
+        self.assertEqual(rm.read_json(archive / "retired/manifest.json"), old_record)
+        self.assertEqual((archive / "name.tkcs.granite.plist").read_bytes(), old_agent)
+        self.assertEqual((archive / "releases" / directory.name / "model.json").read_bytes(), model)
+        previous = archive / "releases" / old_record["previous"]["release"]
+        self.assertEqual(rm.sha(previous / "runtime.json"), previous_pin)
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.assertEqual(weights.stat().st_ino, inode)
+        cache = self.cache.rename(self.home / "relocated hub")
+        self.settings["hub_cache"] = str(cache)
+        with self.layout.lock():
+            self.assertEqual(deploy.stage(self.layout, source, pin), directory)
+            deploy.candidate(self.layout, directory)
+            deploy.install(self.mac, directory)
+        self.assertEqual(rm.sha(directory / "runtime.json"), pin)
+        self.assertEqual((directory / "model.json").read_bytes(),
+                         granite.model_bytes(cache, rm.read_json(directory / "runtime.json")))
+        self.assertNotEqual((directory / "model.json").read_bytes(), model)
+        self.assertEqual((cache / weights.relative_to(self.cache)).stat().st_ino, inode)
+        self.assertIsNone(self.layout.installation()["previous"])
+        self.assertEqual(controller.status(self.mac)["active_mode"], "standby")
+        self.assertFalse(self.host.changes)
+
+    def test_retirement_requires_safe_maintenance_and_exact_bundle(self):
+        source, pin = self.make_bundle()
+        self.install()
+        directory = deploy.stage(self.layout, source, pin)
+        deploy.activate(self.mac, directory.name, True)
+        retire = deploy.retire_for_restage
+        with self.assertRaisesRegex(Refused, "drain"):
+            retire(self.mac, source, pin, False)
+        with self.assertRaisesRegex(Refused, "pin"):
+            retire(self.mac, source, "0" * 64, True)
+        self.layout.pending.touch()
+        with self.assertRaisesRegex(Refused, "activation"):
+            retire(self.mac, source, pin, True)
+        self.layout.pending.unlink()
+        self.host.jobs["ollama"] = 41
+        with self.assertRaisesRegex(Refused, "maintenance"):
+            retire(self.mac, source, pin, True)
+        self.host.jobs.clear()
+        self.host.endpoints["granite"] = 99
+        with self.assertRaisesRegex(Refused, "maintenance"):
+            retire(self.mac, source, pin, True)
+        self.host.endpoints.clear()
+        journal = controller.Journal(self.layout)
+        journal.record("standby", "failed", release_pids=[99])
+        with self.assertRaisesRegex(Refused, "transition"):
+            retire(self.mac, source, pin, True)
+        journal.record("standby", "success")
+        (source / "lock.json").write_text("{}")
+        with self.assertRaises(rm.Invalid):
+            retire(self.mac, source, pin, True)
+        self.assertTrue(directory.is_dir())
+        self.assertEqual(self.layout.installation()["selected"], directory.name)
+        self.assertFalse(list(self.layout.root.glob("rollback-*")))
+        self.assertFalse(self.host.changes)
+
+    def test_interruption_after_archiving_releases_preserves_evidence(self):
+        source, pin = self.make_bundle()
+        directory = deploy.stage(self.layout, source, pin)
+        deploy.install(self.mac, directory)
+        rename = Path.rename
+
+        def interrupt(path, target):
+            if path == self.layout.agents["granite"]:
+                raise InterruptedError
+            return rename(path, target)
+
+        with self.layout.lock(), patch.object(Path, "rename", interrupt), self.assertRaises(InterruptedError):
+            deploy.retire_for_restage(self.mac, source, pin, True)
+        with self.assertRaises(Refused):
+            controller.transition(self.mac, "documents")
+        with self.layout.lock():
+            deploy.uninstall(self.mac)
+        self.assertEqual(self.path.read_bytes(), self.original)
+        saved, = self.layout.root.glob("rollback-*/releases/candidate/runtime.json")
+        self.assertEqual(rm.sha(saved), pin)
+        self.assertFalse(self.host.changes)
+
+    def test_fresh_stage_at_custom_cache(self):
+        source, pin = self.make_bundle()
+        cache = self.cache.rename(self.home / "retained hub")
+        self.settings["hub_cache"] = str(cache)
+        staged = deploy.stage(self.layout, source, pin)
+        m = bundle.verify(source, pin)
+        self.assertEqual(rm.sha(staged / "runtime.json"), pin)
+        model = staged / "model.json"
+        self.assertEqual(model.read_bytes(), granite.model_bytes(cache, m))
+        model.write_bytes(model.read_bytes() + b" ")
+        with self.assertRaisesRegex(Refused, "model.json"):
+            deploy.candidate(self.layout, staged)
 
     def test_offline_install_is_independent_and_reuses_cache(self):
         self.install()
@@ -210,7 +349,7 @@ class Packages(Fixture):
             with self.assertRaises(KeyboardInterrupt):
                 deploy.stage(self.layout, source, pin)
         packages = controller.status(self.mac)["granite_packages"]
-        self.assertEqual(packages["selected"], "kh16-r3")
+        self.assertEqual(packages["selected"], "granite-docling-v2-2b-r1")
         self.assertEqual(packages["incomplete"], ["candidate"])
         with self.assertRaises(FileExistsError):
             deploy.stage(self.layout, source, pin)
@@ -259,8 +398,7 @@ class Upgrades(Fixture):
         snapshot = self.snapshot.parent / m["revision"]
         shutil.copytree(self.snapshot, snapshot, dirs_exist_ok=True)
         model = directory / "model.json"
-        model.write_text(json.dumps(dict(self.info, path=str(snapshot), revision=m["revision"])))
-        m["model_json_sha256"] = rm.sha(model)
+        model.write_text(json.dumps(dict(self.info, path=str(snapshot), revision=m["revision"]), sort_keys=True))
         script = directory / "serve_granite.py"
         script.write_text("raise RuntimeError('new adapter executed')")
         m["scripts"][script.name] = rm.sha(script)
@@ -276,7 +414,7 @@ class Upgrades(Fixture):
         deploy.activate(self.mac, "update", True)
         status = controller.status(self.mac)
         self.assertEqual(status["granite_packages"]["selected"], "update")
-        self.assertEqual(status["granite_packages"]["rollback"], "kh16-r3")
+        self.assertEqual(status["granite_packages"]["rollback"], "granite-docling-v2-2b-r1")
         self.assertEqual(status["runtimes"]["granite"]["configured_revision"], "a" * 40)
         self.host.jobs["granite"] = 51
         self.assertFalse(controller.status(self.mac)["runtimes"]["granite"]["identity_matches"])
@@ -285,7 +423,7 @@ class Upgrades(Fixture):
         self.host.jobs.clear()
         deploy.activate(self.mac, None, True)
         self.assertEqual(self.layout.agents["granite"].read_bytes(), self.original_agent)
-        for name in ("update", "kh16-r3", "../../hub"):
+        for name in ("update", "granite-docling-v2-2b-r1", "../../hub"):
             with self.assertRaises((Refused, rm.Invalid)):
                 deploy.remove_release(self.mac, name, True)
         self.add_package("third")
