@@ -23,12 +23,26 @@ The adapter accepts the native `<doclang>` prompt and one inline page image. It 
 | `scripts` | Exactly the two fixed launcher and adapter basenames mapped to their reviewed SHA-256 digests |
 | `repo`, `revision` | Hub namespace/name and 40 lowercase hex commit ID. No branch names, URLs or traversal. |
 | `assets` | Safe lowercase basenames to objects with positive integer `bytes` and optional `sha256`. All eight v1 adapter inputs are mandatory. Additional non-weight files can be required. One model.safetensors only. |
-| `cache` | `worker-hf-hub-v1` uses the worker's configured `HUB_CACHE/models--NS--NAME/snapshots/REVISION`. Individual Hub symlinks may resolve to sibling repository blobs. |
+| `cache` | `worker-hf-hub-v1` uses the worker's configured `HUB_CACHE/models--NS--NAME/snapshots/REVISION`. See [Hub cache layout](#hub-cache-layout) for the permitted links. |
 | `health` | `granite-healthz-v1` uses the installed local probe address and port, status and identity contract in [readiness](architecture.md#readiness). Expected model and revision come from this same record. |
 | `parameters` | `adapter-defined-v1`. The hash-pinned launcher, adapter, metadata and model inputs define the settings. Only the listener address and port are launcher arguments. No inference overrides. |
 | `ownership` | `exclusive-gpu`. No shared serving, leases or scheduling. |
 
 Stage generates private model.json with exactly repo, revision, mlx_vlm and path. The path joins the site cache to the manifest repository and snapshot revision. Preflight and static inspection recompute the expected bytes from the pinned manifest and agent and require byte equality. The private installation record pins site.json and both plists. Neither host paths nor endpoint settings enter runtime.json. The initial asset list supplies lengths, without independent weight hashes. Verify provenance separately and record any absent weight attestation.
+
+## Hub cache layout
+
+Let `H` be the validated site `hub_cache` and `R` be `H/models--NS--NAME` derived from the approved `repo`. Each required file in `R/snapshots/REVISION` can be a regular file or use either Hub layout. A snapshot can mix them.
+
+| Entry | Permitted destination |
+| --- | --- |
+| Snapshot link | `../../blobs/ETAG` in the same repository. The name is a single component matching `[A-Za-z0-9][A-Za-z0-9._-]*`. |
+| `R/blobs/ETAG` | Regular file, or one link to `../../blobs/HH/XET` under `H`. |
+| `H/blobs/HH/XET` | Regular file only. `XET` is 64 lowercase hex characters and `HH` is its first two. |
+
+Each link must use the exact relative form above or its exact absolute destination. Reject skipped or extra hops, other repositories, detours through `..`, redirected directories, dangling links and cycles. All directories below the worker home along these paths must be real, worker-owned and free of group or other write bits. Links must belong to the worker. Final files must be worker-owned, owner-readable, single-link regular files without group or other write bits. Mode 0400 is valid.
+
+The [2.8.0 downloader](https://github.com/huggingface/huggingface_hub/blob/v2.8.0/src/huggingface_hub/file_download.py) can deduplicate Xet downloads through its [shared store](https://github.com/huggingface/huggingface_hub/blob/v2.8.0/src/huggingface_hub/utils/_shared_blobs.py). The shared key is a Xet file hash. Neither filename supplies a manifest SHA-256. The controller reads the payload directly after validating the chain. It does not manage the store or rely on its marker or `.refs` bookkeeping. Every layout gets the same weight inventory, exact size, optional SHA-256, JSON object and readability checks.
 
 ## Lock and trust
 

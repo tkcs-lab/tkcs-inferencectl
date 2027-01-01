@@ -66,7 +66,37 @@ For shared Ethernet set both Granite address fields to the configured Ollama add
 
 Use a canonical absolute Hub directory under the worker home with trusted directories and no redirected ancestors. Provision the approved snapshot and blobs independently before staging. See [manifest](manifest.md) for asset requirements. Keep outbound package and model access disabled during staging, install and startup.
 
+## Read-only cache preflight
+
+Before first staging, run as `worker` from the clean, approved controller checkout with outbound access blocked. Set `py`, `package`, `pin` and `site` as above. For KH18.2d reuse the original v2 bundle, independent runtime.json SHA-256 and site file. Only the controller checkout changes. Do not prepare a new bundle, move blobs or rewrite links.
+
+Record the current Ollama PID and availability. Stop on any error. This checks the bundle, site, existing Ollama settings and [Hub cache](manifest.md#hub-cache-layout) without creating a release, importing the adapter or changing either service.
+
+```sh
+"${py:?}" -E -s -B - "${package:?}" "${pin:?}" "${site:?}" <<'PY'
+from pathlib import Path
+import sys
+import bundle, deploy, granite, macos, runtime_manifest as rm
+
+home = macos.worker_home()
+package, pin, site_file = sys.argv[1:]
+m = bundle.verify(Path(package), pin)
+macos.check_private(Path(site_file))
+site = macos.validate_site(rm.read_json(Path(site_file)), home)
+original, _ = deploy.read_original(macos.Layout(home).agents["ollama"])
+deploy.managed_ollama(original, site)
+snapshot = granite.snapshot_path(Path(site["hub_cache"]), m)
+granite.trusted(home, snapshot)
+granite.check_assets(snapshot, m["assets"])
+print("Granite cache preflight passed", m["repo"], m["revision"], len(m["assets"]))
+PY
+```
+
+Expect the approved repository, revision and eight assets. A link may end in the repository or continue once to a shared Xet shard under this same Hub root. Inspect each hop and directory with `readlink` and `ls -ld` if validation fails. Reject foreign ownership, group or other write access, redirects and unexpected targets. Never use a shared filename as a content digest. Confirm Ollama is unchanged. This check does not exercise the staged environment.
+
 ## Stage offline before stopping anything
+
+Run `stage` only for an absent release directory. For an already approved stage with the same independent pin, skip that line and repeat `check-granite` and inventory. For an incomplete stage, stop and follow the cleanup guidance below.
 
 ```sh
 release=granite-docling-v2-2b-r1
@@ -81,7 +111,7 @@ Compare the inventory and local model.json to the approved set, site and revisio
 
 Stage creates a private final directory, a fresh `.venv` there without seeded packages, and installs only hash-pinned local wheels with no index or dependency resolution. It runs pip check and the [offline preflight](architecture.md#granite-preflight) before publishing `approved.json`. Check the resolved base interpreter, activation path, installed inventory and script hashes. Confirm the outgoing PID and service are unchanged. Stage and check take the writer lock. They import the reviewed Python dependencies and never run the adapter, register a job or generate a page. Budget disk, CPU and memory for this work.
 
-On error keep the current service running. Check the pinned snapshot, blob links, metadata, versions, interpreter and imports. Fix the source and build a new release. Never edit a deployed release in place. If interrupted before approval, verify that no child installer remains. A partial release is ineligible for selection. Before first install a marked, incomplete release with no Granite agent can be removed with `"$py" -E -s -B deploy.py remove "$release" --drained` after confirming no users of that directory. Otherwise use the maintenance cleanup procedure below. If even the marker is missing, inspect and quarantine the incomplete directory manually. Never move a venv for reuse.
+On error keep the current service running. Check the pinned snapshot, blob links, metadata, versions, interpreter and imports. Changes to package inputs require a new approved release. Never edit a deployed release in place. If interrupted before approval, verify that no child installer remains. A partial release is ineligible for selection. Before first install a marked, incomplete release with no Granite agent can be removed with `"$py" -E -s -B deploy.py remove "$release" --drained` after confirming no users of that directory. Otherwise use the maintenance cleanup procedure below. If even the marker is missing, inspect and quarantine the incomplete directory manually. Never move a venv for reuse.
 
 ## Install in the approved offline window
 

@@ -86,3 +86,20 @@ def approve(directory, m):
     deploy.write_file(directory / "staging.sha256", rm.sha(path).encode())
     deploy.write_file(directory / "approved.json",
                       json.dumps(deploy.receipt_data(directory, rm.sha(path))).encode())
+
+
+def hub_blob(snapshot, name, etag, xet=None):
+    """Move one synthetic asset into the Hub's local or shared store."""
+    asset = snapshot / name
+    repo = snapshot.parent.parent
+    blob = repo / "blobs" / etag
+    blob.parent.mkdir(exist_ok=True)
+    target = blob
+    if xet:
+        target = repo.parent / "blobs" / xet[:2] / xet
+        target.parent.mkdir(parents=True, exist_ok=True)
+        blob.symlink_to(f"../../blobs/{xet[:2]}/{xet}")
+    asset.rename(target)
+    target.chmod(0o400)
+    asset.symlink_to(f"../../blobs/{etag}")
+    return target
