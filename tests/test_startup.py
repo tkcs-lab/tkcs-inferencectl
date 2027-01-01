@@ -32,6 +32,98 @@ class Startup(Fixture):
     def start_documents(self, timeout=300):
         return ctl.transition(self.mac, "documents", drained=True, timeout=timeout)
 
+    def defer_process(self):
+        change = self.mac.change
+
+        def delayed(action, name, deadline):
+            change(action, name, deadline)
+            if action == "kickstart":
+                self.host.jobs[name] = None  # still registered, no visible PID
+
+        return patch.object(self.mac, "change", delayed)
+
+    def test_acquire_after_registration_and_pre_exec_samples(self):
+        def advance(seconds):
+            self.elapsed += seconds
+            if self.elapsed == 0.5:
+                # launchd reports a PID before ps identifies the service.
+                self.host.jobs["granite"] = 51
+                self.host.extra[51] = (1, "/usr/libexec/xpcproxy name.tkcs.granite")
+                self.host.extra[52] = (1, "unrelated")
+                self.host.endpoints["granite"] = None
+            elif self.elapsed == 1:
+                self.host.extra.clear()
+                self.host.endpoints.clear()
+
+        with self.defer_process(), patch.object(self, "sleep", advance):
+            self.assertEqual(self.start_documents(timeout=2), "documents verified")
+        self.assertEqual(self.elapsed, 1)
+        self.assertEqual(self.host.changes, [("bootout", "ollama"), ("bootstrap", "granite"),
+                                             ("kickstart", "granite")])
+
+    def test_acquisition_expires_without_another_start(self):
+        with self.defer_process(), self.assertRaisesRegex(Refused, "granite readiness timeout"):
+            self.start_documents(timeout=1.25)
+        self.assertEqual(self.elapsed, 1.25)
+        self.assertEqual(self.host.changes.count(("kickstart", "granite")), 1)
+        self.assertEqual(self.journal.read(True)["last_transition_result"], "failed")
+
+    def test_acquisition_consumes_readiness_budget(self):
+        self.host.unhealthy.add("granite")
+
+        def advance(seconds):
+            self.elapsed += seconds
+            self.host.jobs["granite"] = 51
+
+        with self.defer_process(), patch.object(self, "sleep", advance), \
+                self.assertRaisesRegex(Refused, "granite readiness timeout"):
+            self.start_documents(timeout=1.25)
+        self.assertEqual(self.elapsed, 1.25)
+
+    def test_lost_registration_during_acquisition(self):
+        with self.defer_process():
+            self.assert_poll_refused("cannot safely acquire", lambda: self.host.jobs.pop("granite"))
+
+    def test_conflict_during_acquisition(self):
+        with self.defer_process():
+            self.assert_poll_refused("another runtime", lambda: self.host.jobs.update(ollama=41))
+
+    def test_released_job_reregistered_during_acquisition(self):
+        with self.defer_process():
+            self.assert_poll_refused("another runtime", lambda: self.host.jobs.update(ollama=None))
+
+    def test_foreign_listener_during_acquisition(self):
+        with self.defer_process():
+            self.assert_poll_refused("unmanaged", lambda: self.host.endpoints.update(granite=99))
+
+    def test_unidentified_launchd_process_with_listener(self):
+        def listen():
+            self.host.jobs["granite"] = 51
+            self.host.extra.update({51: (1, "other"), 52: (51, "other")})
+
+        with self.defer_process():
+            self.assert_poll_refused("cannot safely acquire", listen)
+
+    def test_unknown_endpoint_during_acquisition(self):
+        def connect(address, timeout):
+            if self.elapsed and address[1] == self.settings["granite"]["port"]:
+                raise TimeoutError
+            return self.host.connect(address, timeout)
+
+        with self.defer_process(), patch.object(macos.socket, "create_connection", connect):
+            self.assert_poll_refused("granite endpoint state unknown")
+
+    def test_configuration_drift_before_first_pid(self):
+        with self.defer_process():
+            self.assert_poll_refused("configuration", lambda: (self.granite / "model.json").write_text("{}"))
+
+    def test_lost_process_identity_cannot_reenter_acquisition(self):
+        def lose_identity():
+            self.host.extra.update({51: (1, "other"), 52: (51, "other")})
+            self.host.endpoints["granite"] = None
+
+        self.assert_poll_refused("ownership changed", lose_identity)
+
     def test_listener_appears_during_connect_timeout(self):
         self.host.endpoints["granite"] = None
         samples = []

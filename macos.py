@@ -371,10 +371,10 @@ class Mac:
             site = None
             errors.append(str(exc))
 
-        # Only status needs the configured identity of a stopped Granite job.
+        # Check Granite configuration even before its first PID appears on startup.
         # A failed identity lookup can deny readiness, never erase PID evidence.
         manifest = None
-        if include_config or jobs["granite"][1] is not None:
+        if include_config or starting == "granite" or jobs["granite"][1] is not None:
             try:
                 job = self.layout.plist("granite")
                 manifest, _ = granite.definition(job)
