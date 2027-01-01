@@ -11,6 +11,86 @@
 - [ ] Install offline. Check both plists in `~/Library/LaunchAgents/` with `plutil`. Confirm that `granite.out.log` and `granite.err.log` sit alongside the original Ollama logs in their configured directories. Compare the backup to the original and the effective Ollama dictionaries excluding only `RunAtLoad` and `KeepAlive`. Check file permissions, stable Python path, offline cache reuse, no downloads and no new runtime. Repeat installation and verify no changes.
 - [ ] Verify that launchctl output, process names, ancestry and listening PIDs agree with the controller on this macOS release. Establish standby. Confirm JSON works with both services down and compare memory pressure and swap with native readings.
 
+## 18.2f repeated startup acceptance
+
+**Pending operator execution.** CI cannot certify the Mac Studio. Use the [replacement procedure](runbook.md#kh182f-controller-replacement-and-hardware-reacceptance) through healthy standby. Confirm version `18.2f`, schema 1, the approved site and both model references. Record the controller commit, OS, Ollama and MLX-VLM versions. Pause normal submissions for the entire exercise.
+
+Run each row by hand in order. Complete **at least three full rounds** for 18 successful first invocations. Each round returns to standby. Before each row verify the source mode, save its process tree including runners and record its listener PIDs. For each `--drained` row, independently verify completion of the whole workflow, including pending retries and tool calls or remaining pages. Stop if that cannot be confirmed.
+
+| From | To | One invocation | After verification |
+| --- | --- | --- | --- |
+| Standby | Coding | `time "$ctl" mode coding --timeout 300` | Synthetic coding request |
+| Coding | Documents | `time "$ctl" mode documents --drained --timeout 300` | Synthetic test page |
+| Documents | Coding | `time "$ctl" mode coding --drained --timeout 300` | Synthetic coding request |
+| Coding | Standby | `time "$ctl" mode standby --drained` | Verify full release |
+| Standby | Documents | `time "$ctl" mode documents --timeout 300` | Synthetic test page |
+| Documents | Standby | `time "$ctl" mode standby --drained` | Verify full release |
+
+For **each row**, keep a private record of the round, source and destination, UTC times, wall time, exit code and following evidence.
+
+1. Use the [temporary capture](#temporary-capture-for-one-transition) to sample both services during handover. Inspect `launchctl print` for each GUI label locally and record only state, runs and PID. Compare `ps -axww -o pid=,ppid=,lstart=,command=` and `lsof -nP -iTCP:<port> -sTCP:LISTEN` on both configured ports. Confirm outgoing label unloaded, all old PIDs gone, socket gone and TCP refused before incoming service. Confirm no overlap or extra starts. Keep full commands, environments and logs private.
+2. Require exit 0 on the first invocation. Capture `"$ctl" status --json` privately and require `"$ctl" health` exit 0. Check matching requested, active and observed modes, idle transition, success, no error, no unmanaged or release PIDs, healthy controller and overall health. Confirm one managed healthy owner with the expected listener and ready endpoint in either active mode. Standby requires both endpoints closed and no owner. Compare new `current/transitions.jsonl` entries to the command and timestamps. Require one `started` followed by one `success`.
+3. For coding, use the approved OpenCode path with a synthetic prompt and check the response and expected model in `/api/ps`. For documents, check both Granite match flags, local and authorized client `/healthz`, expected `/v1/models` and an approved synthetic page through Knowledge Hub. Compare DocLang with the reference. Recheck PID stability and health after inference completes.
+
+**On any failure or unexpected activity**, stop the sequence and keep work paused. Do not retry, reconcile, switch, boot out or kill anything during evidence collection. Record stderr and the failed row. Take read-only status and health samples immediately and again after initialization has had time to settle. Compare both labels, process start times and parentage, listeners, endpoint states, journal events and private runtime logs with the failed sample. Share only sanitized metadata. Escalate unresolved ownership or release evidence to the operator. Later [explicit reconciliation](runbook.md#explicit-reconciliation) is a separate recovery decision and cannot turn a failed row into a pass.
+
+### Temporary capture for one transition
+
+Use two worker terminals. In terminal A, from the approved checkout with `py` set as in the runbook, start this foreground sampler **before each row**. It uses the checkout's read-only parsers, reads the installed ports and writes one private JSONL file outside the installation. It takes no controller lock, sends no probes or inference requests and never invokes a mode command. It stops on Ctrl-C, inspection failure or a seven-minute limit.
+
+```sh
+umask 077
+capture=$(mktemp "$HOME/kh18-startup.XXXXXXXX") && printf '%s\n' "$capture"
+"${py:?}" -E -s -B -u - >"${capture:?}" <<'PY'
+from datetime import datetime, timezone
+import json, sys, time
+from macos import Layout, Mac, PATTERNS, RUNTIMES, Refused, descendants, listeners, processes, worker_home
+
+mac = Mac(Layout(worker_home()))
+site = json.loads((mac.layout.current / "site.json").read_bytes())
+end = time.monotonic() + 420
+tracked = set()
+count = 0
+
+def emit(event, **fields):
+    utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    print(json.dumps(dict(utc=utc, sample=count, event=event, **fields)))
+
+try:
+    while time.monotonic() < end:
+        count += 1
+        emit("begin")
+        roots = []
+        for name in RUNTIMES:
+            state, pid = mac.job(name, end)
+            if state not in {"unloaded", "not running", "spawn scheduled", "spawned", "starting", "running"}:
+                state = "unrecognized"
+            emit("job", runtime=name, state=state, pid=pid)
+            roots.append(pid)
+        table = processes(end)
+        for pid in roots:
+            tracked.update(descendants(table, pid))
+        tracked.update(p for p, (_, cmd, _) in table.items()
+                       if any(pattern.search(cmd) for pattern in PATTERNS.values()))
+        emit("ps", live={p: dict(parent=table[p][0], start=" ".join(table[p][2]))
+                         for p in tracked if p in table})
+        for name in RUNTIMES:
+            emit("listen", runtime=name, pids=sorted(listeners(site[name], end)))
+        if count == 1:
+            print("First sample complete", file=sys.stderr)
+        time.sleep(0.1)
+except KeyboardInterrupt:
+    pass
+except (OSError, Refused):
+    emit("inspection_incomplete")
+    sys.exit("Capture incomplete. Check the last sample.")
+PY
+```
+
+Wait for the first complete sample. In terminal B note the round, row and filename, then issue the single timed command. After it returns, allow two more samples and press Ctrl-C **in A only**. Check the capture with `tail -n 24 "$capture"` and compare the UTC times with the journal, elapsed time and local launchd run counts. On failure follow the stop procedure above. Keep the file private and retire it under the site's evidence retention policy.
+
+Timestamps mark completion of individual reads. The 100 ms pause is additional to command time. Use successive `begin` times to measure the actual interval. A missing PID in a complete `ps` sample and an empty listener list are separate observations. Neither proves TCP refusal. Record gaps, incomplete samples or events too short to observe as unverified. Never infer absence of overlap from a gap or repeat a transition to fill it.
+
 ## Exercise from the approved management host over SSH
 
 - [ ] **F03** From a dormant login registration, check the dry-run plan for removal and bootstrap. In a separate approved test session verify a stale dormant registration at the same path is replaced and the reviewed executable, working directory and environment take effect. Check failure to refresh prevents kickstart. Keep private launchctl output local.

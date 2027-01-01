@@ -234,11 +234,15 @@ def output(argv, deadline=None):
 
 def processes(deadline):
     table = {}
-    for line in output(["/bin/ps", "-axww", "-o", "pid=,ppid=,command="], deadline).splitlines():
-        fields = line.split(None, 2)
-        if len(fields) < 2 or not all(f.isdigit() for f in fields[:2]):
+    for line in output(["/bin/ps", "-axww", "-o", "pid=,ppid=,lstart=,command="], deadline).splitlines():
+        # LC_ALL=C lstart has five fields, including the space-padded day.
+        fields = line.split(None, 7)
+        if (len(fields) < 7 or not all(f.isdigit() for f in fields[:2])
+                or not re.fullmatch(r"[A-Za-z]{3} [A-Za-z]{3} [0-9]{1,2} [0-9:]{8} [0-9]{4}",
+                                    " ".join(fields[2:7]))):
             raise Refused("cannot parse process list")
-        table[int(fields[0])] = (int(fields[1]), fields[2] if len(fields) == 3 else "")
+        command = fields[7] if len(fields) == 8 else ""
+        table[int(fields[0])] = (int(fields[1]), command, tuple(fields[2:7]))
     if os.getpid() not in table:
         raise Refused("incomplete process list")
     return table
@@ -251,10 +255,17 @@ PATTERNS = {
 }
 
 
+# Workers count as activity but cannot establish a server identity.
+SERVERS = {
+    "ollama": re.compile(r"(?:^|[\s/])ollama\s+serve(?:\s|$)"),
+    "granite": re.compile(r"(?:^|[\s/])serve_granite\.py(?:\s|$)"),
+}
+
+
 def descendants(table, pid):
     owned = {pid} if pid in table else set()
     while owned:
-        children = {p for p, (parent, _) in table.items() if parent in owned}
+        children = {p for p, (parent, _, _) in table.items() if parent in owned}
         if children <= owned:
             break
         owned.update(children)
@@ -271,6 +282,7 @@ def listeners(ep, deadline, pid=None):
     fields = result.stdout.splitlines()
     if (result.returncode or result.stderr or len(fields) != 3
             or not re.fullmatch(r"p[1-9][0-9]*", fields[0])
+            or (pid and fields[0] != f"p{pid}")
             or not re.fullmatch(r"f[0-9]+", fields[1])
             or fields[2] != f"n{ep['bind']}:{port}"):
         raise Refused("unexpected or ambiguous listening socket")
@@ -351,69 +363,100 @@ class Mac:
                 "bootout": [target], "kickstart": [target]}
         output([LAUNCHCTL, action, *args[action]], deadline)
 
-    def observe(self, deadline=None, *, include_config=False, starting=None):
-        errors = []
-        jobs = {}
-        for name in RUNTIMES:
-            try:
-                jobs[name] = self.job(name, deadline)
-            except Refused as exc:
-                errors.append(str(exc))
-                jobs[name] = ("unknown", None)
-        try:
-            table = processes(deadline)
-        except Refused as exc:
-            errors.append(str(exc))
-            table = {}
+    def ownership(self, deadline, errors, starting=None, *, closing=False):
+        """Read both trees and sockets. Reverse the order after startup probes."""
         try:
             site = self.layout.site()
         except Refused as exc:
             site = None
             errors.append(str(exc))
 
-        # Check Granite configuration even before its first PID appears on startup.
+        def jobs():
+            result = {}
+            for name in RUNTIMES:
+                try:
+                    result[name] = self.job(name, deadline)
+                except Refused as exc:
+                    errors.append(str(exc))
+                    result[name] = ("unknown", None)
+            return result
+
+        def sockets(name, pid=None):
+            if site:
+                try:
+                    return listeners(site[name], deadline, pid)
+                except Refused as exc:
+                    errors.append(f"{name}: {exc}")
+            return None
+
+        if closing:
+            ports = {name: sockets(name) for name in RUNTIMES}
+        else:
+            labels = jobs()
+        try:
+            table = processes(deadline)
+        except Refused as exc:
+            errors.append(str(exc))
+            table = {}
+        if closing:
+            labels = jobs()
+
+        runtimes = {}
+        for name, (state, pid) in labels.items():
+            ep = site[name] if site else {}
+            owned = descendants(table, pid)
+            matched = {p for p, (_, cmd, _) in table.items() if PATTERNS[name].search(cmd)}
+            # The launchd PID must have no other listeners. Runner IPC is separate.
+            direct = sockets(name, pid) if pid else set()
+            port = ports[name] if closing else sockets(name)
+            listening = port or set()
+            unmanaged = (matched | listening) - owned
+            managed = bool(matched & owned)
+            inspected = port is not None and direct is not None
+            active = bool(pid or matched or listening or state not in ("unloaded", "not running"))
+            runtime = dict(inspected=inspected, launchd_state=state, pid=pid, managed=managed,
+                           ownership_verified=inspected and state == "running" and managed and not unmanaged,
+                           process_pids=sorted(owned | matched), listener_pids=sorted(listening),
+                           unmanaged_pids=sorted(unmanaged), port=ep.get("port"), active=active,
+                           bind=ep.get("bind"), probe=ep.get("probe"))
+            if starting == name:
+                # Private startup evidence. Never expose commands or augment status v1.
+                servers = {p for p in owned & matched if SERVERS[name].search(table[p][1])}
+                roots = matched if name == "granite" else servers
+                runtime["generation"] = (pid, table[pid][2]) if pid in roots else None
+                runtime["owned"] = owned
+                runtime["servers"] = {(p, table[p][2]) for p in servers}
+                runtime["sockets_agree"] = direct == (listening & {pid})
+            runtimes[name] = runtime
+        return runtimes, set(table)
+
+    def observe(self, deadline=None, *, include_config=False, starting=None):
+        errors = []
+        runtimes, pids = self.ownership(deadline, errors, starting)
         # A failed identity lookup can deny readiness, never erase PID evidence.
         manifest = None
-        if include_config or starting == "granite" or jobs["granite"][1] is not None:
+        if include_config or starting == "granite" or runtimes["granite"]["pid"] is not None:
             try:
                 job = self.layout.plist("granite")
                 manifest, _ = granite.definition(job)
             except (Refused, granite.Invalid):
                 if starting == "granite":
                     errors.append("cannot verify Granite configuration during startup")
-        runtimes = {}
-        for name in RUNTIMES:
-            ep = site[name] if site else {}
-            state, pid = jobs[name]
-            owned = descendants(table, pid)
-            matched = {p for p, (_, cmd) in table.items() if PATTERNS[name].search(cmd)}
-            listening, endpoint, details = set(), "unknown", {}
-            inspected = False
-            try:
-                if site:
-                    # Also reject a server on another port. Exclude runner
-                    # children, which can legitimately use private IPC ports.
-                    if pid:
-                        listeners(ep, deadline, pid)
-                    listening = listeners(ep, deadline)
-                    inspected = True
-                    endpoint, details = probe(name, ep, deadline, manifest)
-            except Refused as exc:
-                errors.append(f"{name}: {exc}")
-            unmanaged = (matched | listening) - owned
-            managed = bool(matched & owned)
-            owned_listener = bool(listening & owned)
-            managed_job = inspected and state == "running" and managed and not unmanaged
+        for name, runtime in runtimes.items():
+            endpoint, details = "unknown", {}
+            if runtime.pop("inspected"):
+                try:
+                    endpoint, details = probe(name, runtime, deadline, manifest)
+                except Refused as exc:
+                    errors.append(f"{name}: {exc}")
+            listening = runtime["listener_pids"]
             if endpoint == "unknown":
-                # After kickstart a socket can appear between lsof and connect.
-                # Without a listener, keep that sample unknown and unverified.
-                if managed_job and owned_listener:
+                if runtime["ownership_verified"] and listening:
                     endpoint = "unavailable"
-                elif not (starting == name and managed_job and not listening):
+                elif starting != name:
                     errors.append(f"{name} endpoint state unknown")
-            active = bool(pid or matched or listening or endpoint not in ("closed", "unknown")
-                          or state not in ("unloaded", "not running"))
-            verified = managed_job and (endpoint == "closed" or owned_listener)
+            runtime["active"] |= endpoint not in ("closed", "unknown")
+            runtime["ownership_verified"] &= endpoint == "closed" or bool(listening)
             if name == "granite":
                 details = {**granite.identity_fields(manifest), **details}
                 if endpoint == "ready" or (starting == name and manifest is not None):
@@ -426,14 +469,9 @@ class Mac:
                         details["configuration_matches"] = True
             else:
                 details.setdefault("loaded_models", None)
-            runtime = dict(launchd_state=state, pid=pid, managed=managed,
-                           ownership_verified=verified, process_pids=sorted(owned | matched),
-                           listener_pids=sorted(listening), unmanaged_pids=sorted(unmanaged),
-                           endpoint=endpoint, port=ep.get("port"), active=active,
-                           bind=ep.get("bind"), probe=ep.get("probe"),
-                           healthy=verified and endpoint == "ready", **details)
-            runtimes[name] = runtime
-        return runtimes, errors, set(table)
+            runtime.update(endpoint=endpoint, healthy=runtime["ownership_verified"] and endpoint == "ready",
+                           **details)
+        return runtimes, errors, pids
 
 
 def memory():

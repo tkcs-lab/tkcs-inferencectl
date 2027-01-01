@@ -41,8 +41,8 @@ def observed(runtimes):
     return owner
 
 
-def discover(mac, deadline=None, *, starting=None):
-    runtimes, errors, pids = mac.observe(deadline, starting=starting)
+def discover(mac, deadline=None):
+    runtimes, errors, pids = mac.observe(deadline)
     if errors:
         raise Refused(", ".join(errors))
     return runtimes, pids
@@ -227,7 +227,7 @@ def status(mac):
         for mode, details in availability.items():
             if details["reason"] == "start_check_failed":
                 errors.append(f"{mode} start checks failed")
-        return dict(schema_version=1, controller_version="18.2e", granite_packages=packages,
+        return dict(schema_version=1, controller_version="18.2f", granite_packages=packages,
                     controller_healthy=controller_healthy, active_runtime_healthy=active_healthy,
                     mode_availability=availability, **state, observed_mode=actual,
                     active_mode=owner, busy=not locked,
@@ -257,9 +257,11 @@ def poll_delay(deadline):
         time.sleep(min(0.5, remaining))
 
 
-def wait_for_stop(mac, outgoing, old_pids, deadline):
+def wait_for_stop(mac, outgoing, old_pids, deadline, *, released=None):
     while time.monotonic() < deadline:
         runtimes, pids = discover(mac, deadline)
+        if released and runtimes[released]["launchd_state"] != "unloaded":
+            raise Refused("another runtime re-registered during startup")
         if any(r["active"] for name, r in runtimes.items() if name != outgoing):
             raise Refused("another runtime appeared during shutdown")
         if (runtimes[outgoing]["launchd_state"] == "unloaded"
@@ -270,58 +272,170 @@ def wait_for_stop(mac, outgoing, old_pids, deadline):
     raise Refused(f"{outgoing} did not fully stop before timeout")
 
 
-def start(mac, target, timeout, outgoing=None):
-    deadline = time.monotonic() + timeout
-    runtimes, _ = discover(mac, deadline)
-    if observed(runtimes) != "standby":
-        raise Refused("host no longer idle before startup")
-    # A registered path says nothing about the settings cached by launchd.
-    # Never kickstart a registration inherited from login or a previous invocation.
-    if runtimes[target]["launchd_state"] == "not running":
-        mac.change("bootout", target, deadline)
-        wait_for_stop(mac, target, set(), deadline)
-    recheck_start(mac.layout, target)
-    mac.change("bootstrap", target, deadline)
-    runtimes, _ = discover(mac, deadline)
-    if observed(runtimes) != "standby" or runtimes[target]["launchd_state"] != "not running":
-        raise Refused("unexpected state before kickstart")
-    recheck_start(mac.layout, target)
-    mac.change("kickstart", target, deadline)
-    pid = None
-    while time.monotonic() < deadline:
-        runtimes, _ = discover(mac, deadline, starting=target)
-        if (any(r["active"] for name, r in runtimes.items() if name != target)
-                or (outgoing and runtimes[outgoing]["launchd_state"] != "unloaded")):
-            raise Refused("another runtime appeared during startup")
-        runtime = runtimes[target]
-        if runtime["unmanaged_pids"]:
-            raise Refused(f"unmanaged {target} process or listener during startup")
-        if target == "granite":
-            if runtime["identity_matches"] is False or runtime["configuration_matches"] is False:
-                raise Refused("Granite identity or configuration inconsistent during startup")
-        # A successful kickstart can precede a recognizable command in ps.
-        # Only wait on a quiet registration until we acquire the managed PID.
+STARTING_STATES = {"not running", "spawn scheduled", "spawned", "starting", "running"}
+
+
+def startup_evidence(runtimes):
+    """Bounded, allowlisted fields only. launchctl state text is external input."""
+    fields = []
+    for name, runtime in runtimes.items():
         state = runtime["launchd_state"]
-        managed = state == "running" and runtime["pid"] is not None and runtime["managed"]
-        if pid is not None:
-            if not managed or runtime["pid"] != pid:
-                raise Refused(f"{target} exited or ownership changed during startup")
-        elif managed:
-            pid = runtime["pid"]
+        if state not in STARTING_STATES | {"unloaded", "unknown"}:
+            state = "unrecognized"
+        owner = ("unattributed" if runtime["unmanaged_pids"] else
+                 "managed" if runtime["managed"] else "unverified")
+        fields.append(f"{name}(state={state} pid={runtime['pid']} owner={owner} "
+                      f"listeners={runtime['listener_pids']} endpoint={runtime.get('endpoint', 'unchecked')})")
+    return " ".join(fields)
+
+
+class Startup:
+    def __init__(self, mac, target, timeout, outgoing):
+        self.mac = mac
+        self.target = target
+        self.other = next(name for name in RUNTIMES if name != target)
+        self.outgoing = outgoing
+        self.began = time.monotonic()
+        self.deadline = self.began + timeout
+        self.generation = None
+        self.listener = None
+        self.phase = "registration"
+        self.kind = "unavailable"
+        self.before = {}
+        self.after = {}
+
+    def failure(self, reason):
+        now = time.monotonic()
+        evidence = startup_evidence(self.before)
+        if self.after:
+            evidence += " recheck=" + startup_evidence(self.after)
+        return Refused(f"{reason} [target={self.target} phase={self.phase} observation={self.kind} "
+                       f"elapsed={now - self.began:.3f}s remaining={max(0, self.deadline - now):.3f}s "
+                       f"outgoing={self.outgoing or 'none'} {evidence}]")
+
+    def check_sample(self, runtimes, errors):
+        if errors:
+            raise Refused(", ".join(errors))
+        self.kind = "unsafe"
+        other = runtimes[self.other]
+        if other["active"] or (self.outgoing and other["launchd_state"] != "unloaded"):
+            raise Refused("another runtime appeared during startup")
+
+    def inspect(self):
+        """Return a reason to poll again, or None for verified readiness."""
+        self.kind = "unavailable"
+        self.after = {}
+        self.before, errors, pids = self.mac.observe(self.deadline, starting=self.target)
+        self.check_sample(self.before, errors)
+        first = self.before[self.target]
+        if first.get("identity_matches") is False or first.get("configuration_matches") is False:
+            raise Refused("Granite identity or configuration inconsistent during startup")
+        # Check each edge against confirmed pins. Opening evidence also guards
+        # against replacement during this probe, but stays local to the poll.
+        generation, listener = self.check_identity(first, self.generation, self.listener)
+        # A listener can precede its entry in ps. A PID already seen outside a
+        # known tree cannot become ours just because it is later reparented.
+        foreign = set(first["unmanaged_pids"])
+        if first["pid"] in pids and foreign & pids:
+            raise Refused(f"unmanaged {self.target} process or listener during startup")
+
+        self.kind = "unavailable"
+        self.after, _ = self.mac.ownership(self.deadline, errors, self.target, closing=True)
+        self.check_sample(self.after, errors)
+        last = self.after[self.target]
+        generation, listener = self.check_identity(last, generation, listener)
+        if last["unmanaged_pids"] or foreign - last["owned"]:
+            raise Refused(f"unmanaged {self.target} process or listener during startup")
+        seen = set(first["listener_pids"] + last["listener_pids"])
+        if seen and (not last["generation"] or seen - {pid for pid, _ in last["servers"]}):
+            raise Refused(f"cannot safely acquire {self.target} process with unidentified listener")
+
+        if first["healthy"]:
+            recheck_start(self.mac.layout, self.target)
         else:
-            if (state not in ("not running", "spawn scheduled", "spawned", "starting", "running")
-                    or runtime["listener_pids"] or runtime["endpoint"] != "closed"):
-                raise Refused(f"cannot safely acquire {target} process during startup")
-            validate_agents(mac.layout)
+            validate_agents(self.mac.layout)
+        self.kind = "inconsistent"
+        for key in ("launchd_state", "pid", "generation", "listener_pids", "servers"):
+            if first[key] != last[key]:
+                return f"{key} changed across probe"
+        if not first["sockets_agree"] or not last["sockets_agree"]:
+            return "PID and port socket inspections disagree"
+        if first["endpoint"] == "ready" and not first["listener_pids"]:
+            return "ready without observed listener"
+        # Only a consistent ownership bracket can establish durable pins.
+        if generation:
+            self.generation, self.listener = generation, listener
+            self.phase = "readiness"
+        self.kind = "unavailable"
+        if first["endpoint"] == "unknown":
+            return f"{self.target} endpoint state unknown"
+        if not self.generation:
+            return "waiting for running managed process"
+        if not first["healthy"] or not last["ownership_verified"]:
+            return "waiting for owned listener and readiness"
+        return None
+
+    def check_identity(self, runtime, expected, listener):
+        """Validate one edge and return provisional identities without pinning."""
+        running = runtime["launchd_state"] == "running"
+        generation = runtime["generation"] if running else None
+        if expected and generation != expected:
+            raise Refused(f"{self.target} exited or ownership changed during startup")
+        if runtime["launchd_state"] not in STARTING_STATES:
+            raise Refused(f"cannot safely acquire {self.target} process: unexpected registration state")
+        if generation:
+            if listener and listener not in runtime["servers"]:
+                raise Refused(f"{self.target} listener exited or ownership changed during startup")
+            for server in runtime["servers"]:
+                if server[0] in runtime["listener_pids"]:
+                    if listener and listener != server:
+                        raise Refused(f"{self.target} listener ownership changed during startup")
+                    listener = server
+        return generation, listener
+
+    def run(self):
+        mac, target, deadline = self.mac, self.target, self.deadline
+        self.before, errors, _ = mac.observe(deadline)
+        self.check_sample(self.before, errors)
+        if observed(self.before) != "standby":
+            raise Refused("host no longer idle before startup")
+        # Never kickstart a registration inherited from login or a previous invocation.
+        if self.before[target]["launchd_state"] == "not running":
+            mac.change("bootout", target, deadline)
+            wait_for_stop(mac, target, set(), deadline, released=self.outgoing)
+        recheck_start(mac.layout, target)
+        self.kind = "unavailable"
+        mac.change("bootstrap", target, deadline)
+        self.before, errors, _ = mac.observe(deadline)
+        self.check_sample(self.before, errors)
+        if observed(self.before) != "standby" or self.before[target]["launchd_state"] != "not running":
+            raise Refused("unexpected state before kickstart")
+        recheck_start(mac.layout, target)
+        self.kind = "unavailable"
+        self.phase = "kickstart"
+        mac.change("kickstart", target, deadline)
+        self.phase = "acquisition"
+        pending = "deadline expired"
+        while time.monotonic() < deadline:
+            pending = self.inspect()
+            if pending is None:
+                if time.monotonic() < deadline:
+                    return
+                self.kind = "unavailable"
+                pending = "late healthy sample"
+                break
             poll_delay(deadline)
-            continue
-        if runtime["healthy"]:
-            validate_agents(mac.layout)
-            if time.monotonic() < deadline:
-                return
-            break
-        poll_delay(deadline)
-    raise Refused(f"{target} readiness timeout")
+        raise Refused(f"{target} readiness timeout: {pending}")
+
+
+def start(mac, target, timeout, outgoing=None):
+    startup = Startup(mac, target, timeout, outgoing)
+    try:
+        startup.run()
+    except Refused as exc:
+        raise startup.failure(str(exc)) from None
+    except OSError:
+        raise startup.failure("local I/O failure") from None
 
 
 def transition(mac, mode, drained=False, dry_run=False, timeout=180, recover=False):
