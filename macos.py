@@ -206,11 +206,16 @@ def validate_runtime(job):
             raise Refused(str(exc)) from None
 
 
-def run(argv, deadline=None, timeout=5):
+def bounded_timeout(deadline, timeout):
     if deadline is not None:
         timeout = min(timeout, deadline - time.monotonic())
         if timeout <= 0:
             raise Refused("operation timed out")
+    return timeout
+
+
+def run(argv, deadline=None, timeout=5):
+    timeout = bounded_timeout(deadline, timeout)
     try:
         # Never pass SSH environment, proxy settings or stdin to a subprocess.
         return subprocess.run(argv, capture_output=True, stdin=subprocess.DEVNULL,
@@ -275,7 +280,7 @@ def listeners(ep, deadline, pid=None):
 def probe(name, ep, deadline, manifest):
     """Only a refused TCP connection counts as closed. Never follow redirects."""
     host, port = ep["probe"], ep["port"]
-    timeout = 1 if deadline is None else min(1, max(0, deadline - time.monotonic()))
+    timeout = bounded_timeout(deadline, 1)
     try:
         with socket.create_connection((host, port), timeout=timeout):
             pass
@@ -346,7 +351,7 @@ class Mac:
                 "bootout": [target], "kickstart": [target]}
         output([LAUNCHCTL, action, *args[action]], deadline)
 
-    def observe(self, deadline=None, *, include_config=False):
+    def observe(self, deadline=None, *, include_config=False, starting=None):
         errors = []
         jobs = {}
         for name in RUNTIMES:
@@ -374,7 +379,8 @@ class Mac:
                 job = self.layout.plist("granite")
                 manifest, _ = granite.definition(job)
             except (Refused, granite.Invalid):
-                pass
+                if starting == "granite":
+                    errors.append("cannot verify Granite configuration during startup")
         runtimes = {}
         for name in RUNTIMES:
             ep = site[name] if site else {}
@@ -397,20 +403,20 @@ class Mac:
             unmanaged = (matched | listening) - owned
             managed = bool(matched & owned)
             owned_listener = bool(listening & owned)
-            # A full accept queue can time out even at TCP connect. Only an
-            # independently verified live listener makes this an availability issue.
-            if (inspected and endpoint == "unknown" and state == "running" and managed
-                    and owned_listener and not unmanaged):
-                endpoint = "unavailable"
+            managed_job = inspected and state == "running" and managed and not unmanaged
             if endpoint == "unknown":
-                errors.append(f"{name} endpoint state unknown")
+                # After kickstart a socket can appear between lsof and connect.
+                # Without a listener, keep that sample unknown and unverified.
+                if managed_job and owned_listener:
+                    endpoint = "unavailable"
+                elif not (starting == name and managed_job and not listening):
+                    errors.append(f"{name} endpoint state unknown")
             active = bool(pid or matched or listening or endpoint not in ("closed", "unknown")
                           or state not in ("unloaded", "not running"))
-            verified = bool(inspected and state == "running" and managed and not unmanaged
-                            and (endpoint == "closed" or owned_listener))
+            verified = managed_job and (endpoint == "closed" or owned_listener)
             if name == "granite":
                 details = {**granite.identity_fields(manifest), **details}
-                if endpoint == "ready":
+                if endpoint == "ready" or (starting == name and manifest is not None):
                     try:
                         granite.configured_snapshot(job, manifest)
                     except (Refused, granite.Invalid):

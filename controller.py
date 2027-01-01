@@ -41,8 +41,8 @@ def observed(runtimes):
     return owner
 
 
-def discover(mac, deadline=None):
-    runtimes, errors, pids = mac.observe(deadline)
+def discover(mac, deadline=None, *, starting=None):
+    runtimes, errors, pids = mac.observe(deadline, starting=starting)
     if errors:
         raise Refused(", ".join(errors))
     return runtimes, pids
@@ -227,7 +227,7 @@ def status(mac):
         for mode, details in availability.items():
             if details["reason"] == "start_check_failed":
                 errors.append(f"{mode} start checks failed")
-        return dict(schema_version=1, controller_version="18.2c", granite_packages=packages,
+        return dict(schema_version=1, controller_version="18.2e", granite_packages=packages,
                     controller_healthy=controller_healthy, active_runtime_healthy=active_healthy,
                     mode_availability=availability, **state, observed_mode=actual,
                     active_mode=owner, busy=not locked,
@@ -251,6 +251,12 @@ def plan(runtimes, target):
     return outgoing, target
 
 
+def poll_delay(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
+        time.sleep(min(0.5, remaining))
+
+
 def wait_for_stop(mac, outgoing, old_pids, deadline):
     while time.monotonic() < deadline:
         runtimes, pids = discover(mac, deadline)
@@ -260,7 +266,7 @@ def wait_for_stop(mac, outgoing, old_pids, deadline):
                 and runtimes[outgoing]["endpoint"] == "closed"
                 and not runtimes[outgoing]["active"] and not old_pids & pids):
             return
-        time.sleep(0.5)
+        poll_delay(deadline)
     raise Refused(f"{outgoing} did not fully stop before timeout")
 
 
@@ -281,19 +287,27 @@ def start(mac, target, timeout):
         raise Refused("unexpected state before kickstart")
     recheck_start(mac.layout, target)
     mac.change("kickstart", target, deadline)
+    pid = None
     while time.monotonic() < deadline:
-        runtimes, _ = discover(mac, deadline)
+        runtimes, _ = discover(mac, deadline, starting=target)
         if any(r["active"] for name, r in runtimes.items() if name != target):
             raise Refused("another runtime appeared during startup")
-        # A fork between launchctl print, ps and lsof can transiently look
-        # unmanaged. Wait for positive ownership, never issue a second start.
         runtime = runtimes[target]
-        if runtime["healthy"]:
-            return
-        if target == "granite" and runtime["ownership_verified"]:
+        if runtime["unmanaged_pids"]:
+            raise Refused(f"unmanaged {target} process or listener during startup")
+        if (runtime["launchd_state"] != "running" or not runtime["managed"]
+                or (pid is not None and runtime["pid"] != pid)):
+            raise Refused(f"{target} exited or ownership changed during startup")
+        pid = runtime["pid"]
+        if target == "granite":
             if runtime["identity_matches"] is False or runtime["configuration_matches"] is False:
-                raise Refused("Granite identity missing or inconsistent during startup")
-        time.sleep(0.5)
+                raise Refused("Granite identity or configuration inconsistent during startup")
+        if runtime["healthy"]:
+            validate_agents(mac.layout)
+            if time.monotonic() < deadline:
+                return
+            break
+        poll_delay(deadline)
     raise Refused(f"{target} readiness timeout")
 
 
