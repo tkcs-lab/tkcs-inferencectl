@@ -103,6 +103,26 @@ class StartupSafety(Fixture):
         with self.assertRaisesRegex(macos.Refused, "ownership changed"):
             self.poll("unfamiliar")
 
+    def test_corroborated_runtime_cannot_revert_to_proxy_before_readiness(self):
+        for closing_state in ("unfamiliar", "running"):
+            with self.subTest(closing_state=closing_state):
+                self.host.extra.clear()
+                self.start = ctl.Startup(self.mac, "ollama", 10, None)
+                self.start.phase = "acquisition"
+                pending = self.poll("unfamiliar", closing_state)
+                self.assertIsNotNone(pending)
+                if closing_state == "running":
+                    self.assertIn("changed", pending)
+                first, last = self.start.before["ollama"], self.start.after["ollama"]
+                self.assertIsNotNone(first["generation"])
+                self.assertEqual(first["generation"], last["generation"])
+                self.assertFalse(first["seen_listeners"] | last["seen_listeners"])
+                self.assertIsNone(self.start.generation)
+                self.assertEqual(self.start.phase, "acquisition")
+                self.proxy()  # Same registered PID and start time, wrong direction of exec.
+                with self.assertRaisesRegex(macos.Refused, "ownership changed"):
+                    self.poll("unfamiliar")
+
     def test_new_pid_after_discarded_state_change(self):
         self.assertIn("changed", self.poll("new state", "running"))
         self.assertIsNone(self.start.generation)

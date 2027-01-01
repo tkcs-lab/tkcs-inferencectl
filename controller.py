@@ -298,6 +298,7 @@ class Startup:
         # A registered PID and observed birth constrain replacement immediately.
         # Neither establishes that the expected runtime has taken ownership.
         self.pid = self.started = None
+        self.runtime_confirmed = False
         self.generation = None
         self.listener = None
         self.phase = "registration"
@@ -356,8 +357,10 @@ class Startup:
         else:
             validate_agents(self.mac.layout)
         self.kind = "inconsistent"
-        # A listener independently identified on both edges constrains future
-        # checks even if launchd changed state during this probe.
+        # Two matching runtime reads rule out a later proxy even if we
+        # discard this response. Readiness still requires a consistent poll.
+        if generation and first["generation"] == generation:
+            self.runtime_confirmed = True
         if (listener and listener in first["servers"] and listener[0] in first["listener_pids"]
                 and listener[0] in last["listener_pids"] and first["sockets_agree"]
                 and last["sockets_agree"]):
@@ -391,6 +394,7 @@ class Startup:
         generation = runtime["generation"]
         if (runtime["exited"] or (self.pid and pid != self.pid)
                 or (self.started and started and started != self.started)
+                or (self.runtime_confirmed and runtime["proxy"])
                 or (expected and generation != expected)):
             raise Refused(f"{self.target} exited or ownership changed during startup")
         if started and not generation and not runtime["proxy"]:

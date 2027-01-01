@@ -61,23 +61,60 @@ class Startup(Fixture):
         self.assertEqual(self.host.changes, [("bootstrap", "ollama"), ("kickstart", "ollama")])
 
     def test_ollama_exec_and_http_ready_after_ps(self):
-        def run(argv, *args, **kwargs):
-            result = self.host.run(argv, *args, **kwargs)
-            if argv[0] == "/bin/ps" and self.host.jobs.get("ollama") and not self.elapsed:
-                self.host.extra.clear()
-                self.host.uids.clear()
-            return result
+        self.check_exec_after_ps("running")
 
-        def launch(action, name, deadline):
-            macos.Mac.change(self.mac, action, name, deadline)
-            if action == "kickstart":
+    def test_hypothetical_mixed_time_xpcproxy_then_ready(self):
+        # Hypothetical interleaving. The native capture did not record commands
+        # or a successful HTTP response during the initial proxy observation.
+        self.check_exec_after_ps("xpcproxy")
+
+    def check_exec_after_ps(self, opening_state):
+        port_query = f"-iTCP:{self.settings['ollama']['port']}"
+        events = []
+        deadlines = set()
+
+        def run(argv, deadline=None, **kwargs):
+            result = self.host.run(argv, deadline, **kwargs)
+            if not self.host.jobs.get("ollama"):
+                return result
+            deadlines.add(deadline)
+            if argv[1] == "kickstart":
                 self.host.extra.update({41: (1, "xpcproxy"), 42: (41, "other")})
                 self.host.uids[41] = os.getuid() + 1
+                self.host.endpoints["ollama"] = None
+            elif argv[1] == "print" and argv[-1].endswith(".ollama"):
+                if not events:
+                    result.stdout = result.stdout.replace("state = running", "state = " + opening_state)
+                events.append(result.stdout.split("state = ")[1].splitlines()[0])
+            elif argv[0] == "/bin/ps":
+                if "xpcproxy" in result.stdout:
+                    events.append("proxy")
+                    # ps already captured the old image. Exec and bind before lsof.
+                    self.host.extra.clear()
+                    self.host.uids.clear()
+                    self.host.endpoints.clear()
+                else:
+                    self.assertIn(f"41 1 {os.getuid()} ", result.stdout)
+                    self.assertIn("ollama serve", result.stdout)
+                    events.append("server")
+            elif argv[0] == "/usr/sbin/lsof" and argv[3] == port_query:
+                self.assertTrue(result.stdout.startswith("p41\n"))
+                events.append("listener")
+            elif argv[-1].endswith("/api/ps"):
+                self.assertTrue(result.stdout.endswith("\n200"))
+                events.append(("HTTP", self.elapsed))
+            return result
 
-        with patch.object(self.mac, "change", launch), patch.object(macos, "run", run):
-            self.assertEqual(self.start_coding(), "coding verified")
-        self.assertEqual(self.elapsed, 0.5)
+        with patch.object(macos, "run", run):
+            self.assertEqual(self.start_coding(timeout=1), "coding verified")
+        self.assertEqual(events, [
+            opening_state, "proxy", "listener", ("HTTP", 0), "listener", "server", "running",
+            "running", "server", "listener", ("HTTP", 0.5), "listener", "server", "running",
+        ])
+        self.assertEqual(deadlines, {1})
         self.assertEqual(self.host.changes, [("bootstrap", "ollama"), ("kickstart", "ollama")])
+        self.assertEqual([json.loads(line)["event"] for line in self.journal.log.read_text().splitlines()],
+                         ["started", "success"])
 
     def test_unknown_state_around_ready_endpoint_expires_without_restart(self):
         def run(argv, *args, **kwargs):
