@@ -295,6 +295,7 @@ class Packages(Fixture):
 
     def test_fresh_stage_at_custom_cache(self):
         source, pin = self.make_bundle()
+        fixture.hub_blob(self.snapshot, "model.safetensors", "a" * 64, "b" * 64)
         cache = self.cache.rename(self.home / "retained hub")
         self.settings["hub_cache"] = str(cache)
         staged = deploy.stage(self.layout, source, pin)
@@ -403,6 +404,20 @@ class Upgrades(Fixture):
         script.write_text("raise RuntimeError('new adapter executed')")
         m["scripts"][script.name] = rm.sha(script)
         fixture.approve(directory, m)
+
+    def test_revalidate_shared_blobs_on_activation_and_rollback(self):
+        update = self.snapshot.parent / ("a" * 40)
+        for snapshot, release in ((update, "update"), (self.snapshot, None)):
+            payload = fixture.hub_blob(snapshot, "model.safetensors", snapshot.name, snapshot.name[:1] * 64)
+            before = self.layout.installation()
+            payload.chmod(0o666)
+            with self.assertRaises(Refused):
+                deploy.activate(self.mac, release, True)
+            self.assertEqual(self.layout.installation(), before)
+            payload.chmod(0o400)
+            deploy.activate(self.mac, release, True)
+        self.assertEqual(self.layout.agents["granite"].read_bytes(), self.original_agent)
+        self.assertFalse(self.host.changes)
 
     def test_exclusive_activation_rollback_and_cleanup(self):
         self.host.jobs["ollama"] = 41

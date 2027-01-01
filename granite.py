@@ -4,11 +4,12 @@ import json
 import os
 import platform
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
 
-from runtime_manifest import Invalid, load, regular, release, require, sha
+from runtime_manifest import Invalid, load, regular, release, require, sha, sha_stream
 
 
 def releases(home):
@@ -25,14 +26,14 @@ def model_bytes(cache, m):
                            mlx_vlm=mlx), sort_keys=True).encode()
 
 
-def trusted(home, path):
+def trusted(home, path, message="unsafe Granite directory"):
     """No redirection below the account home. Check every ancestor before writing."""
     for part in path.relative_to(home).parts:
         require(part != "..", "unsafe Granite path")
         home = home / part
         info = home.lstat()
         require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
-                and not info.st_mode & 0o022, "unsafe Granite directory")
+                and not info.st_mode & 0o022, message)
 
 
 def definition(job):
@@ -74,29 +75,61 @@ def configured_snapshot(job, m):
         require(metadata.read_bytes() == model_bytes(cache, m),
                 "unexpected Granite model.json identity or path")
         snapshot = snapshot_path(cache, m)
-        expected = Path(env["HOME"]).resolve() / snapshot.relative_to(env["HOME"])
-        if (not snapshot.is_dir()
-                or snapshot.resolve(strict=True) != expected):
-            raise Invalid("Granite model.json path does not match pinned cache snapshot")
-        trusted(Path(env["HOME"]), snapshot)
+        home = Path(env["HOME"])
+        error = "Granite model.json path does not match pinned cache snapshot"
+        trusted(home, snapshot, error)
+        require(snapshot.resolve(strict=True) == home.resolve() / snapshot.relative_to(home), error)
         return snapshot
     except (OSError, ValueError, RuntimeError) as exc:
         raise Invalid("unreadable Granite scripts, model.json or cache snapshot") from exc
 
 
+def cache_asset(snapshot, name):
+    """Check each literal hop from the configured snapshot before accessing its target."""
+    repo = snapshot.parent.parent
+    cache = repo.parent
+    path = snapshot / name
+    info = path.lstat()
+    for root in (repo, cache):
+        if not stat.S_ISLNK(info.st_mode):
+            break
+        error = f"unexpected Granite cache link for {name}"
+        require(info.st_uid == os.getuid(), error)
+        target = os.readlink(path)
+        leaf = os.path.basename(target)
+        if root == repo:
+            require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", leaf), error)
+            suffix = leaf
+        else:
+            # huggingface-hub 2.8.0 shards by Xet file hash, not content SHA-256.
+            require(re.fullmatch(r"[0-9a-f]{64}", leaf), error)
+            suffix = f"{leaf[:2]}/{leaf}"
+        path = root / "blobs" / suffix
+        require(target in (f"../../blobs/{suffix}", str(path)), error)
+        trusted(root, path.parent, "unsafe Granite cache directory")
+        info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid()
+            and info.st_mode & stat.S_IRUSR and not info.st_mode & 0o022,
+            f"unsafe Granite cache asset {name}")
+    return path, info
+
+
 def check_assets(snapshot, assets):
     try:
+        # Standalone checks also start at the configured Hub root.
+        cache = snapshot.parents[2]
+        trusted(cache.parent, snapshot, "unsafe Granite cache directory")
         if set(snapshot.glob("*.safetensors")) != {snapshot / "model.safetensors"}:
             raise Invalid("unexpected weight inventory in Granite cache")
         for name, spec in assets.items():
-            path = snapshot / name
-            if not path.is_file() or path.stat().st_size != spec["bytes"]:
-                raise Invalid(f"missing or incomplete Granite cache asset {name}")
-            if path.is_symlink() and path.resolve(strict=True).parent != snapshot.parent.parent.resolve() / "blobs":
-                raise Invalid(f"unexpected Granite cache link for {name}")
-            if "sha256" in spec and sha(path) != spec["sha256"]:
-                raise Invalid(f"modified Granite cache asset {name}")
-            with path.open("rb") as stream:
+            path, info = cache_asset(snapshot, name)
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                opened = os.fstat(stream.fileno())
+                require(os.path.samestat(info, opened) and opened.st_size == spec["bytes"],
+                        f"missing or incomplete Granite cache asset {name}")
+                if "sha256" in spec:
+                    require(sha_stream(stream) == spec["sha256"], f"modified Granite cache asset {name}")
+                    stream.seek(0)
                 if name.endswith(".json"):
                     data = json.load(stream)
                     if not isinstance(data, dict) or not data:
@@ -205,7 +238,6 @@ def health(data, m):
 def inspect(job):
     """Read-only status. Do not execute package code or import MLX on a busy GPU."""
     from importlib.metadata import distributions
-    import re
 
     result = dict(validation="failed", dependencies="unchecked", assets="unchecked")
     try:

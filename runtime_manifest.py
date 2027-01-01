@@ -39,10 +39,14 @@ def release(value):
 
 
 def sha(path):
-    h = hashlib.sha256()
     with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            h.update(chunk)
+        return sha_stream(stream)
+
+
+def sha_stream(stream):
+    h = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        h.update(chunk)
     return h.hexdigest()
 
 
