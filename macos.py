@@ -16,6 +16,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple, Optional
 
 import granite
 import runtime_manifest as rm
@@ -232,17 +233,27 @@ def output(argv, deadline=None):
     return result.stdout
 
 
+class Process(NamedTuple):
+    parent: int
+    command: str
+    started: tuple
+    uid: int
+
+
 def processes(deadline):
     table = {}
-    for line in output(["/bin/ps", "-axww", "-o", "pid=,ppid=,lstart=,command="], deadline).splitlines():
+    columns = "pid=,ppid=,uid=,lstart=,command="
+    for line in output(["/bin/ps", "-axww", "-o", columns], deadline).splitlines():
         # LC_ALL=C lstart has five fields, including the space-padded day.
-        fields = line.split(None, 7)
-        if (len(fields) < 7 or not all(f.isdigit() for f in fields[:2])
+        fields = line.split(None, 8)
+        if (len(fields) < 8 or not all(f.isdigit() for f in fields[:3])
                 or not re.fullmatch(r"[A-Za-z]{3} [A-Za-z]{3} [0-9]{1,2} [0-9:]{8} [0-9]{4}",
-                                    " ".join(fields[2:7]))):
+                                    " ".join(fields[3:8]))):
             raise Refused("cannot parse process list")
-        command = fields[7] if len(fields) == 8 else ""
-        table[int(fields[0])] = (int(fields[1]), command, tuple(fields[2:7]))
+        pid, parent, uid = map(int, fields[:3])
+        if pid in table:
+            raise Refused("duplicate pid in process list")
+        table[pid] = Process(parent, fields[8] if len(fields) == 9 else "", tuple(fields[3:8]), uid)
     if os.getpid() not in table:
         raise Refused("incomplete process list")
     return table
@@ -265,7 +276,7 @@ SERVERS = {
 def descendants(table, pid):
     owned = {pid} if pid in table else set()
     while owned:
-        children = {p for p, (parent, _, _) in table.items() if parent in owned}
+        children = {p for p, proc in table.items() if proc.parent in owned}
         if children <= owned:
             break
         owned.update(children)
@@ -327,6 +338,80 @@ def probe(name, ep, deadline, manifest):
     return "ready", {"loaded_models": models}
 
 
+class Job(NamedTuple):
+    state: str
+    pid: Optional[int] = None
+    runs: Optional[int] = None
+    exit_code: Optional[int] = None
+
+
+def parse_job(text, path):
+    """Select direct service fields. Never search nested environments or coalitions."""
+    lines = text.strip("\n").split("\n")
+    if len(lines) < 3 or not lines[0].endswith(" = {") or lines[-1] != "}":
+        raise Refused("incomplete launchd service dictionary")
+    fields = {}
+    indent = None
+    nested = False
+    for line in lines[1:-1]:
+        if not line.strip():
+            continue
+        row = line.lstrip(" \t")
+        prefix = line[:len(line) - len(row)]
+        if indent is None:
+            indent = prefix
+        if nested:
+            if line == indent + "}":
+                nested = False
+            continue
+        if not indent or prefix != indent or row == "}":
+            raise Refused("ambiguous launchd indentation")
+        nested = row.endswith(" = {")
+        match = re.match(r"(path|state|pid|runs|last exit code)(?=\s|=|$)", row)
+        if not match:
+            continue
+        key = match[1]
+        value = row[len(key) + 3:] if row.startswith(key + " = ") else ""
+        if key in ("runs", "last exit code"):
+            # Malformed or repeated counters supply no evidence, even if identical.
+            fields[key] = value if key not in fields else None
+        elif key in fields or not value.strip() or nested:
+            raise Refused("ambiguous launchd service field")
+        else:
+            fields[key] = value
+    if nested or fields.get("path") != str(path) or "state" not in fields:
+        raise Refused("unrecognized launchd job or output")
+    # Only a missing service can produce our internal absence sentinel.
+    if fields["state"] == "unloaded":
+        raise Refused("contradictory launchd registration")
+    pid = fields.get("pid")
+    if pid is not None and (not re.fullmatch(r"[1-9][0-9]{0,9}", pid) or not 1 < int(pid) <= 2147483647):
+        raise Refused("invalid launchd pid")
+
+    def number(key):
+        value = fields.get(key)
+        return int(value) if value and re.fullmatch(r"0|[1-9][0-9]{0,9}", value) else None
+
+    return Job(fields["state"], int(pid) if pid else None, number("runs"), number("last exit code"))
+
+
+def bounded_state(value):
+    """Bound before JSON encoding. Never truncate values used for decisions."""
+    return value if len(value) <= 96 else value[:93] + "..."
+
+
+def state_text(value):
+    value = bounded_state(value)
+    return value if re.fullmatch(r"[a-zA-Z0-9 _.-]+", value) else json.dumps(value)
+
+
+def launch_proxy(command, name):
+    # This is the command of the registered PID, independent of launchd's state text.
+    parts = command.split()
+    return (bool(parts) and parts[0] in ("xpcproxy", "/usr/libexec/xpcproxy")
+            and parts[1:] in ([], ["name.tkcs." + name]))
+
+
 class Mac:
     def __init__(self, layout):
         self.layout = layout
@@ -344,18 +429,9 @@ class Mac:
         result = run([LAUNCHCTL, "print", f"{self.domain}/{label}"], deadline)
         if result.returncode:
             if f'Could not find service "{label}"' in result.stderr:
-                return "unloaded", None
+                return Job("unloaded")
             raise Refused(f"cannot inspect {name} in worker GUI domain")
-        fields = {}
-        # Ignore indented sub-dictionaries (including the job's environment).
-        for key, value in re.findall(r"^(?:\t|    )(path|state|pid) = (.+)$", result.stdout, re.M):
-            fields[key] = value
-        if fields.get("path") != str(self.layout.agents[name]) or "state" not in fields:
-            raise Refused(f"unrecognized {name} job or launchctl output")
-        pid = fields.get("pid")
-        if pid is not None and (not pid.isdigit() or int(pid) <= 1):
-            raise Refused("invalid launchd pid")
-        return fields["state"], int(pid) if pid else None
+        return parse_job(result.stdout, self.layout.agents[name])
 
     def change(self, action, name, deadline):
         target = f"{self.domain}/name.tkcs.{name}"
@@ -378,7 +454,7 @@ class Mac:
                     result[name] = self.job(name, deadline)
                 except Refused as exc:
                     errors.append(str(exc))
-                    result[name] = ("unknown", None)
+                    result[name] = Job("unknown")
             return result
 
         def sockets(name, pid=None):
@@ -402,30 +478,44 @@ class Mac:
             labels = jobs()
 
         runtimes = {}
-        for name, (state, pid) in labels.items():
+        for name, job in labels.items():
+            state, pid = job.state, job.pid
             ep = site[name] if site else {}
             owned = descendants(table, pid)
-            matched = {p for p, (_, cmd, _) in table.items() if PATTERNS[name].search(cmd)}
+            matched = {p for p, proc in table.items() if PATTERNS[name].search(proc.command)}
+            root = table.get(pid)
+            servers = {p for p in owned & matched if SERVERS[name].search(table[p].command)}
+            roots = matched if name == "granite" else servers
             # The launchd PID must have no other listeners. Runner IPC is separate.
             direct = sockets(name, pid) if pid else set()
             port = ports[name] if closing else sockets(name)
             listening = port or set()
+            worker = os.getuid()
+            managed = bool(root and root.parent == 1 and root.uid == worker and pid in roots)
             unmanaged = (matched | listening) - owned
-            managed = bool(matched & owned)
+            # A socket may appear after ps sampled a proxy. The closing read
+            # must attribute it to a worker-owned server before we can wait.
+            unmanaged.update(p for p in matched & owned if table[p].uid != worker)
             inspected = port is not None and direct is not None
             active = bool(pid or matched or listening or state not in ("unloaded", "not running"))
             runtime = dict(inspected=inspected, launchd_state=state, pid=pid, managed=managed,
-                           ownership_verified=inspected and state == "running" and managed and not unmanaged,
+                           ownership_verified=(inspected and state == "running" and managed
+                                                  and not unmanaged and listening <= servers),
                            process_pids=sorted(owned | matched), listener_pids=sorted(listening),
                            unmanaged_pids=sorted(unmanaged), port=ep.get("port"), active=active,
                            bind=ep.get("bind"), probe=ep.get("probe"))
             if starting == name:
                 # Private startup evidence. Never expose commands or augment status v1.
-                servers = {p for p in owned & matched if SERVERS[name].search(table[p][1])}
-                roots = matched if name == "granite" else servers
-                runtime["generation"] = (pid, table[pid][2]) if pid in roots else None
+                runtime["started"] = root.started if root else None
+                runtime["generation"] = (pid, root.started) if managed else None
+                runtime["proxy"] = bool(root and root.parent == 1 and not (owned & matched)
+                                        and launch_proxy(root.command, name))
+                runtime["seen_listeners"] = listening | (direct or set())
+                runtime["exited"] = (state == "not running" and pid is None and not matched
+                                     and not listening and job.runs == 1
+                                     and job.exit_code is not None and job.exit_code <= 255)
                 runtime["owned"] = owned
-                runtime["servers"] = {(p, table[p][2]) for p in servers}
+                runtime["servers"] = {(p, table[p].started) for p in servers}
                 runtime["sockets_agree"] = direct == (listening & {pid})
             runtimes[name] = runtime
         return runtimes, set(table)

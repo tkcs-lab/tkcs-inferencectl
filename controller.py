@@ -10,7 +10,8 @@ import time
 import granite
 import runtime_manifest as rm
 
-from macos import (Layout, Mac, RUNTIMES, Refused, check_private, memory, output,
+from macos import (Layout, Mac, RUNTIMES, Refused, bounded_state, check_private, memory,
+                   output, state_text,
                    validate_executable, validate_runtime, worker_home, write_file)
 
 MODES = {"coding": "ollama", "documents": "granite", "standby": None}
@@ -227,7 +228,9 @@ def status(mac):
         for mode, details in availability.items():
             if details["reason"] == "start_check_failed":
                 errors.append(f"{mode} start checks failed")
-        return dict(schema_version=1, controller_version="18.2f", granite_packages=packages,
+        for runtime in runtimes.values():
+            runtime["launchd_state"] = bounded_state(runtime["launchd_state"])
+        return dict(schema_version=1, controller_version="18.2g", granite_packages=packages,
                     controller_healthy=controller_healthy, active_runtime_healthy=active_healthy,
                     mode_availability=availability, **state, observed_mode=actual,
                     active_mode=owner, busy=not locked,
@@ -272,16 +275,11 @@ def wait_for_stop(mac, outgoing, old_pids, deadline, *, released=None):
     raise Refused(f"{outgoing} did not fully stop before timeout")
 
 
-STARTING_STATES = {"not running", "spawn scheduled", "spawned", "starting", "running"}
-
-
 def startup_evidence(runtimes):
-    """Bounded, allowlisted fields only. launchctl state text is external input."""
+    """Bound and escape external state text without guessing launchd's vocabulary."""
     fields = []
     for name, runtime in runtimes.items():
-        state = runtime["launchd_state"]
-        if state not in STARTING_STATES | {"unloaded", "unknown"}:
-            state = "unrecognized"
+        state = state_text(runtime["launchd_state"])
         owner = ("unattributed" if runtime["unmanaged_pids"] else
                  "managed" if runtime["managed"] else "unverified")
         fields.append(f"{name}(state={state} pid={runtime['pid']} owner={owner} "
@@ -297,6 +295,9 @@ class Startup:
         self.outgoing = outgoing
         self.began = time.monotonic()
         self.deadline = self.began + timeout
+        # A registered PID and observed birth constrain replacement immediately.
+        # Neither establishes that the expected runtime has taken ownership.
+        self.pid = self.started = None
         self.generation = None
         self.listener = None
         self.phase = "registration"
@@ -330,8 +331,8 @@ class Startup:
         first = self.before[self.target]
         if first.get("identity_matches") is False or first.get("configuration_matches") is False:
             raise Refused("Granite identity or configuration inconsistent during startup")
-        # Check each edge against confirmed pins. Opening evidence also guards
-        # against replacement during this probe, but stays local to the poll.
+        # A one-sided server/listener match remains provisional. Check both
+        # edges for concrete replacements even when the response is discarded.
         generation, listener = self.check_identity(first, self.generation, self.listener)
         # A listener can precede its entry in ps. A PID already seen outside a
         # known tree cannot become ours just because it is later reparented.
@@ -346,7 +347,7 @@ class Startup:
         generation, listener = self.check_identity(last, generation, listener)
         if last["unmanaged_pids"] or foreign - last["owned"]:
             raise Refused(f"unmanaged {self.target} process or listener during startup")
-        seen = set(first["listener_pids"] + last["listener_pids"])
+        seen = first["seen_listeners"] | last["seen_listeners"]
         if seen and (not last["generation"] or seen - {pid for pid, _ in last["servers"]}):
             raise Refused(f"cannot safely acquire {self.target} process with unidentified listener")
 
@@ -355,6 +356,12 @@ class Startup:
         else:
             validate_agents(self.mac.layout)
         self.kind = "inconsistent"
+        # A listener independently identified on both edges constrains future
+        # checks even if launchd changed state during this probe.
+        if (listener and listener in first["servers"] and listener[0] in first["listener_pids"]
+                and listener[0] in last["listener_pids"] and first["sockets_agree"]
+                and last["sockets_agree"]):
+            self.listener = listener
         for key in ("launchd_state", "pid", "generation", "listener_pids", "servers"):
             if first[key] != last[key]:
                 return f"{key} changed across probe"
@@ -362,9 +369,10 @@ class Startup:
             return "PID and port socket inspections disagree"
         if first["endpoint"] == "ready" and not first["listener_pids"]:
             return "ready without observed listener"
-        # Only a consistent ownership bracket can establish durable pins.
-        if generation:
-            self.generation, self.listener = generation, listener
+        # Only positive running evidence can complete acquisition. Unfamiliar
+        # text cannot authorize readiness, erase identity or establish exit.
+        if generation and first["launchd_state"] == "running":
+            self.generation = generation
             self.phase = "readiness"
         self.kind = "unavailable"
         if first["endpoint"] == "unknown":
@@ -376,21 +384,26 @@ class Startup:
         return None
 
     def check_identity(self, runtime, expected, listener):
-        """Validate one edge and return provisional identities without pinning."""
-        running = runtime["launchd_state"] == "running"
-        generation = runtime["generation"] if running else None
-        if expected and generation != expected:
+        """Keep PID/birth constraints across polls, independently of command recognition."""
+        if runtime["launchd_state"] == "unloaded":
+            raise Refused(f"cannot safely acquire {self.target} process: registration lost")
+        pid, started = runtime["pid"], runtime["started"]
+        generation = runtime["generation"]
+        if (runtime["exited"] or (self.pid and pid != self.pid)
+                or (self.started and started and started != self.started)
+                or (expected and generation != expected)):
             raise Refused(f"{self.target} exited or ownership changed during startup")
-        if runtime["launchd_state"] not in STARTING_STATES:
-            raise Refused(f"cannot safely acquire {self.target} process: unexpected registration state")
-        if generation:
-            if listener and listener not in runtime["servers"]:
-                raise Refused(f"{self.target} listener exited or ownership changed during startup")
-            for server in runtime["servers"]:
-                if server[0] in runtime["listener_pids"]:
-                    if listener and listener != server:
-                        raise Refused(f"{self.target} listener ownership changed during startup")
-                    listener = server
+        if started and not generation and not runtime["proxy"]:
+            raise Refused(f"cannot safely acquire {self.target} process: unexpected process identity")
+        self.pid = pid
+        self.started = started or self.started
+        if listener and (not generation or listener not in runtime["servers"]):
+            raise Refused(f"{self.target} listener exited or ownership changed during startup")
+        for server in runtime["servers"]:
+            if server[0] in runtime["listener_pids"]:
+                if listener and listener != server:
+                    raise Refused(f"{self.target} listener ownership changed during startup")
+                listener = server
         return generation, listener
 
     def run(self):
@@ -548,7 +561,7 @@ def main(argv=None):
                       f"observed={report['observed_mode']} "
                       f"transition={report['transition_state']} healthy={report['healthy']}")
                 for name, runtime in report["runtimes"].items():
-                    print(f"{name}: {runtime['launchd_state']} pid={runtime['pid']} "
+                    print(f"{name}: {state_text(runtime['launchd_state'])} pid={runtime['pid']} "
                           f"endpoint={runtime['endpoint']} unmanaged={runtime['unmanaged_pids']}")
                 for error in report["errors"]:
                     print(error)

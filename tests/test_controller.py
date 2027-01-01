@@ -24,6 +24,7 @@ class SimulatedHost:
         self.mac = mac
         self.jobs = {}  # absent = unloaded, None = loaded but dormant
         self.extra = {}
+        self.uids = {}
         self.changes = []
         self.endpoints = {}
         self.failure = None
@@ -77,7 +78,8 @@ class SimulatedHost:
             pid = self.jobs[name]
             state = "not running" if pid is None else "running"
             data = f"\tpath = {path}\n\tstate = {state}\n"
-            return 0, data + (f"\tpid = {pid}\n" if pid else ""), ""
+            data += f"\tpid = {pid}\n" if pid else ""
+            return 0, f"{args[0]} = {{\n{data}}}\n", ""
         self.changes.append((action, name))
         if self.failure == action:
             return 5, "", "private launch error"
@@ -104,7 +106,7 @@ class SimulatedHost:
         if argv[0] == "/bin/launchctl":
             return result(*self.launchctl(*argv[1:]))
         if argv[0] == "/bin/ps":
-            return result(out="".join(f"{p} {parent} Mon Jan  1 12:00:00 2024 {cmd}\n"
+            return result(out="".join(f"{p} {parent} {self.uids.get(p, os.getuid())} Mon Jan  1 12:00:00 2024 {cmd}\n"
                                       for p, (parent, cmd) in self.processes().items()))
         if argv[0] == "/usr/sbin/lsof":
             site = self.mac.layout.initial_site

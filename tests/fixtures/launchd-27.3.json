@@ -1,0 +1,27 @@
+{
+  "source_sha256": "7c3c17ff42e578bc04c6efc1321e50ea2a649c988c693712d377d1d46c1517c9",
+  "host": "macOS 27.3 arm64, probe revision 2",
+  "cases": {
+    "immediate": [
+      {"lines": [8, 10], "state": "xpcproxy", "runs": 1, "exit": "(never exited)", "pid": 26691, "parent": 1, "same_uid": false, "listeners": [], "endpoint": "not_probed"},
+      {"lines": [9, 12], "state": "running", "runs": 1, "exit": "(never exited)", "pid": 26691, "parent": 1, "same_uid": true, "listeners": [], "endpoint": "not_probed"},
+      {"lines": [13, 19], "state": "running", "runs": 1, "exit": "(never exited)", "pid": 26691, "parent": 1, "same_uid": true, "listeners": [26691], "endpoint": "ready"}
+    ],
+    "delayed": [
+      {"lines": [64, 66], "state": "xpcproxy", "runs": 1, "exit": "(never exited)", "pid": 26776, "parent": 1, "same_uid": false, "listeners": [], "endpoint": "not_probed"},
+      {"lines": [71, 75], "state": "running", "runs": 1, "exit": "(never exited)", "pid": 26776, "parent": 1, "same_uid": true, "listeners": [], "endpoint": "not_probed"},
+      {"lines": [98, 103], "state": "running", "runs": 1, "exit": "(never exited)", "pid": 26776, "parent": 1, "same_uid": true, "listeners": [26776], "endpoint": "warming"},
+      {"lines": [120, 124], "state": "running", "runs": 1, "exit": "(never exited)", "pid": 26776, "parent": 1, "same_uid": true, "listeners": [26776], "endpoint": "ready"}
+    ],
+    "pre_exec": [
+      {"lines": [157, 160], "state": "xpcproxy", "runs": 1, "exit": "(never exited)", "pid": 26939, "parent": 1, "same_uid": true, "listeners": [], "endpoint": "not_probed"},
+      {"lines": [179, 184], "state": "running", "runs": 1, "exit": "(never exited)", "pid": 26939, "parent": 1, "same_uid": true, "listeners": [], "endpoint": "not_probed"},
+      {"lines": [186, 193], "state": "running", "runs": 1, "exit": "(never exited)", "pid": 26939, "parent": 1, "same_uid": true, "listeners": [26939], "endpoint": "ready"}
+    ],
+    "exit": [
+      {"lines": [223, 225], "state": "xpcproxy", "runs": 1, "exit": "(never exited)", "pid": 27045, "parent": 1, "same_uid": false, "listeners": [], "endpoint": "not_probed"},
+      {"lines": [226, 230], "state": "running", "runs": 1, "exit": "(never exited)", "pid": 27045, "parent": 1, "same_uid": true, "listeners": [], "endpoint": "not_probed"},
+      {"lines": [252, 254], "state": "not running", "runs": 1, "exit": 23, "pid": null, "parent": null, "same_uid": null, "listeners": [], "endpoint": "not_probed"}
+    ]
+  }
+}

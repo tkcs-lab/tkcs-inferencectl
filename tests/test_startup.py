@@ -65,16 +65,32 @@ class Startup(Fixture):
             result = self.host.run(argv, *args, **kwargs)
             if argv[0] == "/bin/ps" and self.host.jobs.get("ollama") and not self.elapsed:
                 self.host.extra.clear()
+                self.host.uids.clear()
             return result
 
         def launch(action, name, deadline):
             macos.Mac.change(self.mac, action, name, deadline)
             if action == "kickstart":
                 self.host.extra.update({41: (1, "xpcproxy"), 42: (41, "other")})
+                self.host.uids[41] = os.getuid() + 1
 
         with patch.object(self.mac, "change", launch), patch.object(macos, "run", run):
             self.assertEqual(self.start_coding(), "coding verified")
         self.assertEqual(self.elapsed, 0.5)
+        self.assertEqual(self.host.changes, [("bootstrap", "ollama"), ("kickstart", "ollama")])
+
+    def test_unknown_state_around_ready_endpoint_expires_without_restart(self):
+        def run(argv, *args, **kwargs):
+            result = self.host.run(argv, *args, **kwargs)
+            if argv[1] == "print" and self.host.jobs.get("ollama"):
+                result.stdout = result.stdout.replace("state = running", "state = future state")
+            return result
+
+        with patch.object(macos, "run", run), self.assertRaisesRegex(Refused, "readiness timeout") as exc:
+            self.start_coding(timeout=1.25)
+        self.assertIn("state=future state", str(exc.exception))
+        self.assertIn("endpoint=ready", str(exc.exception))
+        self.assertEqual(self.elapsed, 1.25)
         self.assertEqual(self.host.changes, [("bootstrap", "ollama"), ("kickstart", "ollama")])
 
     def test_reregistration_during_http_invalidates_success(self):
@@ -341,7 +357,9 @@ class Startup(Fixture):
             if argv[0] == "/bin/ps" and self.host.changes[-1:] == [("kickstart", "ollama")]:
                 self.host.jobs["ollama"] = 41
                 if self.elapsed == 0.5:
-                    result.stdout = result.stdout.replace("ollama serve", "xpcproxy")
+                    result.stdout = result.stdout.replace("/local/bin/ollama serve",
+                                                          "/usr/libexec/xpcproxy name.tkcs.ollama")
+                    result.stdout = result.stdout.replace("ollama runner", "other")
             return result
 
         def advance(seconds):
@@ -455,7 +473,7 @@ class Startup(Fixture):
         before = self.journal.log.read_bytes()
         self.host.endpoints.clear()
         report = ctl.status(self.mac)
-        self.assertEqual((report["schema_version"], report["controller_version"]), (1, "18.2f"))
+        self.assertEqual((report["schema_version"], report["controller_version"]), (1, "18.2g"))
         for key in ("requested_mode", "active_mode", "observed_mode"):
             self.assertEqual(report[key], "documents")
         self.assertTrue(report["controller_healthy"] and report["active_runtime_healthy"])
@@ -612,7 +630,8 @@ class ProbeBudget(unittest.TestCase):
 
 class NativeProcessTable(unittest.TestCase):
     def test_start_time_and_command(self):
-        parent, command, started = macos.processes(None)[os.getpid()]
+        parent, command, started, uid = macos.processes(None)[os.getpid()]
         self.assertEqual(parent, os.getppid())
+        self.assertEqual(uid, os.getuid())
         self.assertTrue(command)
         self.assertEqual(len(started), 5)

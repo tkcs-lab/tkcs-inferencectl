@@ -11,9 +11,9 @@
 - [ ] Install offline. Check both plists in `~/Library/LaunchAgents/` with `plutil`. Confirm that `granite.out.log` and `granite.err.log` sit alongside the original Ollama logs in their configured directories. Compare the backup to the original and the effective Ollama dictionaries excluding only `RunAtLoad` and `KeepAlive`. Check file permissions, stable Python path, offline cache reuse, no downloads and no new runtime. Repeat installation and verify no changes.
 - [ ] Verify that launchctl output, process names, ancestry and listening PIDs agree with the controller on this macOS release. Establish standby. Confirm JSON works with both services down and compare memory pressure and swap with native readings.
 
-## 18.2f repeated startup acceptance
+## 18.2g repeated startup acceptance
 
-**Pending operator execution.** CI cannot certify the Mac Studio. Use the [replacement procedure](runbook.md#kh182f-controller-replacement-and-hardware-reacceptance) through healthy standby. Confirm version `18.2f`, schema 1, the approved site and both model references. Record the controller commit, OS, Ollama and MLX-VLM versions. Pause normal submissions for the entire exercise.
+**Pending operator execution.** CI cannot certify the Mac Studio. Use the [replacement procedure](runbook.md#kh182g-controller-replacement-and-hardware-reacceptance) through healthy standby. Confirm version `18.2g`, schema 1, the approved site and both model references. Record the controller commit, OS, Ollama and MLX-VLM versions. Pause normal submissions for the entire exercise.
 
 Run each row by hand in order. Complete **at least three full rounds** for 18 successful first invocations. Each round returns to standby. Before each row verify the source mode, save its process tree including runners and record its listener PIDs. For each `--drained` row, independently verify completion of the whole workflow, including pending retries and tool calls or remaining pages. Stop if that cannot be confirmed.
 
@@ -28,7 +28,7 @@ Run each row by hand in order. Complete **at least three full rounds** for 18 su
 
 For **each row**, keep a private record of the round, source and destination, UTC times, wall time, exit code and following evidence.
 
-1. Use the [temporary capture](#temporary-capture-for-one-transition) to sample both services during handover. Inspect `launchctl print` for each GUI label locally and record only state, runs and PID. Compare `ps -axww -o pid=,ppid=,lstart=,command=` and `lsof -nP -iTCP:<port> -sTCP:LISTEN` on both configured ports. Confirm outgoing label unloaded, all old PIDs gone, socket gone and TCP refused before incoming service. Confirm no overlap or extra starts. Keep full commands, environments and logs private.
+1. Use the [temporary capture](#temporary-capture-for-one-transition) to sample both services during handover. Inspect `launchctl print` for each GUI label locally and record only state, runs and PID. Compare `ps -axww -o pid=,ppid=,uid=,lstart=,command=` and `lsof -nP -iTCP:<port> -sTCP:LISTEN` on both configured ports. Confirm outgoing label unloaded, all old PIDs gone, socket gone and TCP refused before incoming service. Confirm no overlap or extra starts. Keep full commands, environments and logs private.
 2. Require exit 0 on the first invocation. Capture `"$ctl" status --json` privately and require `"$ctl" health` exit 0. Check matching requested, active and observed modes, idle transition, success, no error, no unmanaged or release PIDs, healthy controller and overall health. Confirm one managed healthy owner with the expected listener and ready endpoint in either active mode. Standby requires both endpoints closed and no owner. Compare new `current/transitions.jsonl` entries to the command and timestamps. Require one `started` followed by one `success`.
 3. For coding, use the approved OpenCode path with a synthetic prompt and check the response and expected model in `/api/ps`. For documents, check both Granite match flags, local and authorized client `/healthz`, expected `/v1/models` and an approved synthetic page through Knowledge Hub. Compare DocLang with the reference. Recheck PID stability and health after inference completes.
 
@@ -43,8 +43,8 @@ umask 077
 capture=$(mktemp "$HOME/kh18-startup.XXXXXXXX") && printf '%s\n' "$capture"
 "${py:?}" -E -s -B -u - >"${capture:?}" <<'PY'
 from datetime import datetime, timezone
-import json, sys, time
-from macos import Layout, Mac, PATTERNS, RUNTIMES, Refused, descendants, listeners, processes, worker_home
+import json, os, sys, time
+from macos import Layout, Mac, PATTERNS, RUNTIMES, Refused, bounded_state, descendants, listeners, processes, worker_home
 
 mac = Mac(Layout(worker_home()))
 site = json.loads((mac.layout.current / "site.json").read_bytes())
@@ -62,17 +62,17 @@ try:
         emit("begin")
         roots = []
         for name in RUNTIMES:
-            state, pid = mac.job(name, end)
-            if state not in {"unloaded", "not running", "spawn scheduled", "spawned", "starting", "running"}:
-                state = "unrecognized"
-            emit("job", runtime=name, state=state, pid=pid)
-            roots.append(pid)
+            job = mac.job(name, end)
+            emit("job", runtime=name, state=bounded_state(job.state), pid=job.pid,
+                 runs=job.runs, exit_code=job.exit_code)
+            roots.append(job.pid)
         table = processes(end)
         for pid in roots:
             tracked.update(descendants(table, pid))
-        tracked.update(p for p, (_, cmd, _) in table.items()
-                       if any(pattern.search(cmd) for pattern in PATTERNS.values()))
-        emit("ps", live={p: dict(parent=table[p][0], start=" ".join(table[p][2]))
+        tracked.update(p for p, proc in table.items()
+                       if any(pattern.search(proc.command) for pattern in PATTERNS.values()))
+        emit("ps", live={p: dict(parent=table[p].parent, same_uid=table[p].uid == os.getuid(),
+                                 start=" ".join(table[p].started))
                          for p in tracked if p in table})
         for name in RUNTIMES:
             emit("listen", runtime=name, pids=sorted(listeners(site[name], end)))
@@ -89,7 +89,7 @@ PY
 
 Wait for the first complete sample. In terminal B note the round, row and filename, then issue the single timed command. After it returns, allow two more samples and press Ctrl-C **in A only**. Check the capture with `tail -n 24 "$capture"` and compare the UTC times with the journal, elapsed time and local launchd run counts. On failure follow the stop procedure above. Keep the file private and retire it under the site's evidence retention policy.
 
-Timestamps mark completion of individual reads. The 100 ms pause is additional to command time. Use successive `begin` times to measure the actual interval. A missing PID in a complete `ps` sample and an empty listener list are separate observations. Neither proves TCP refusal. Record gaps, incomplete samples or events too short to observe as unverified. Never infer absence of overlap from a gap or repeat a transition to fill it.
+The sampler records the direct service state (up to 96 characters, JSON escaped) and exposes missing or ambiguous counters as null. It never uses a state allowlist. Timestamps mark completion of individual reads. The 100 ms pause is additional to command time. Use successive `begin` times to measure the actual interval. A missing PID in a complete `ps` sample and an empty listener list are separate observations. Neither proves TCP refusal. Record gaps, incomplete samples or events too short to observe as unverified. Never infer absence of overlap from a gap or repeat a transition to fill it.
 
 ## Exercise from the approved management host over SSH
 
