@@ -1,4 +1,4 @@
-"""Small offline KH16 stand-ins. The real adapter loads the model at import time."""
+"""Small offline stand-ins. The real adapter loads the model at import time."""
 
 import hashlib
 import json
@@ -11,7 +11,7 @@ import deploy
 import runtime_manifest as rm
 
 
-TEMPLATE = deploy.SOURCE / "manifests/kh16-r3.json"
+TEMPLATE = deploy.SOURCE / "manifests/granite-docling-v2-2b-r1.json"
 CONFIG = rm.read_json(TEMPLATE)
 MODEL = CONFIG["repo"]
 REVISION = CONFIG["revision"]
@@ -21,13 +21,7 @@ SCRIPTS = CONFIG["scripts"]
 ASSET_BYTES = {k: v["bytes"] for k, v in CONFIG["assets"].items()}
 
 
-LAUNCHER = b'''#!/usr/bin/env bash
-set -euo pipefail
-cd "$(dirname "$0")"
-source .venv/bin/activate
-export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
-exec python -u serve_granite.py
-'''
+LAUNCHER = (deploy.SOURCE / "runtime/start-model.sh").read_bytes()
 
 
 def prepare(case):
@@ -54,7 +48,7 @@ def prepare(case):
         (case.snapshot / name).write_bytes(data.ljust(size))
     case.info = dict(repo=MODEL, revision=REVISION,
                      path=str(case.snapshot), mlx_vlm=MLX_VLM)
-    (directory / "model.json").write_text(json.dumps(case.info))
+    (directory / "model.json").write_text(json.dumps(case.info, sort_keys=True))
 
     # Real activation at the permanent path with local stub packages.
     case.venv = directory / ".venv"
@@ -81,7 +75,7 @@ def prepare(case):
                       sha256="0" * 64) for k, v in PACKAGES.items()}
     (directory / "lock.json").write_text(json.dumps(dict(schema_version=1, wheels=wheels)))
     m = dict(CONFIG, python=platform.python_version(), lock_sha256=rm.sha(directory / "lock.json"),
-             model_json_sha256=rm.sha(directory / "model.json"),
+             inventory_sha256=rm.inventory_digest(PACKAGES),
              assets={k: dict(bytes=v) for k, v in ASSET_BYTES.items()})
     approve(directory, m)
 

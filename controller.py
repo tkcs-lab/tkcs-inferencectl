@@ -10,7 +10,7 @@ import time
 import granite
 import runtime_manifest as rm
 
-from macos import (Layout, Mac, PORTS, Refused, check_private, memory, output,
+from macos import (Layout, Mac, RUNTIMES, Refused, check_private, memory, output,
                    validate_executable, validate_runtime, worker_home, write_file)
 
 MODES = {"coding": "ollama", "documents": "granite", "standby": None}
@@ -56,7 +56,7 @@ def no_pending(layout):
 def validate_agents(layout):
     """Service identity and activation safety apply even when stopping a damaged runtime."""
     no_pending(layout)
-    return {name: layout.plist(name) for name in PORTS}
+    return {name: layout.plist(name) for name in RUNTIMES}
 
 
 def recheck_start(layout, target):
@@ -192,7 +192,7 @@ def status(mac):
                          error="cannot read controller state", release_pids=[])
         actual = "unknown" if errors else observed(runtimes)
         owner = "unknown" if errors else active_mode(runtimes)
-        for name in PORTS:
+        for name in RUNTIMES:
             try:
                 layout.plist(name)
             except Refused as exc:
@@ -227,7 +227,7 @@ def status(mac):
         for mode, details in availability.items():
             if details["reason"] == "start_check_failed":
                 errors.append(f"{mode} start checks failed")
-        return dict(schema_version=1, controller_version="18.2b", granite_packages=packages,
+        return dict(schema_version=1, controller_version="18.2c", granite_packages=packages,
                     controller_healthy=controller_healthy, active_runtime_healthy=active_healthy,
                     mode_availability=availability, **state, observed_mode=actual,
                     active_mode=owner, busy=not locked,
@@ -373,7 +373,7 @@ def arguments(argv):
     commands.add_parser("status", allow_abbrev=False).add_argument("--json", action="store_true")
     commands.add_parser("health")
     logs = commands.add_parser("logs")
-    logs.add_argument("runtime", choices=PORTS)
+    logs.add_argument("runtime", choices=RUNTIMES)
     mode = commands.add_parser("mode", allow_abbrev=False)
     mode.add_argument("mode", choices=MODES)
     mode.add_argument("--dry-run", action="store_true")

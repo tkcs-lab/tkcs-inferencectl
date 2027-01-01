@@ -18,30 +18,34 @@ import controller
 import granite as adapter
 import runtime_manifest as rm
 
-from macos import Layout, Mac, Refused, check_private, validate_runtime, worker_home, write_file
+from macos import (Layout, Mac, Refused, check_endpoint, check_private, validate_runtime,
+                   worker_home, write_file)
 
 SOURCE = Path(__file__).resolve().parent
-OLLAMA = "/opt/homebrew/bin/ollama"
 TRIGGERS = ("Sockets", "MachServices", "WatchPaths", "QueueDirectories", "StartInterval",
             "StartCalendarInterval", "LaunchEvents", "OnDemand", "OtherJobEnabled")
 
 
-def managed_ollama(original):
+def managed_ollama(original, site):
     job = plistlib.loads(original)
     args = job.get("ProgramArguments", [])
-    if (job.get("Label") != "name.tkcs.ollama" or len(args) < 2
-            or job.get("Program", args[0]) != OLLAMA or args[1] != "serve"):
+    if (job.get("Label") != "name.tkcs.ollama" or not isinstance(args, list) or len(args) != 2
+            or not isinstance(args[0], str) or not Path(args[0]).is_absolute()
+            or Path(args[0]).name != "ollama" or job.get("Program", args[0]) != args[0]
+            or args[1] != "serve"):
         raise Refused("review existing Ollama executable, arguments and label")
     if (any(key in job for key in TRIGGERS)
             or any(job.get(key) for key in ("Disabled", "LaunchOnlyOnce", "StartOnMount"))):
         raise Refused("review additional Ollama launchd triggers or disabled job")
+    check_endpoint(job, "ollama", site)
     job.update(RunAtLoad=False, KeepAlive=False)
     return job
 
 
-def render_granite(home, ollama, directory, cache, pin=None):
-    if (directory != adapter.releases(home) / rm.release(directory.name)
-            or cache != adapter.hub(home)):
+def render_granite(home, ollama, directory, site, pin=None):
+    cache = Path(site["hub_cache"])
+    ep = site["granite"]
+    if directory != adapter.releases(home) / rm.release(directory.name):
         raise Refused("use the worker Granite releases and shared Hub cache")
     adapter.trusted(home, directory)
     check_private(directory, directory=True)
@@ -57,6 +61,7 @@ def render_granite(home, ollama, directory, cache, pin=None):
     job["ProgramArguments"] = [str(directory / "start-model.sh")]
     job["WorkingDirectory"] = str(directory)
     job["EnvironmentVariables"].update(HOME=str(home), HF_HUB_CACHE=str(cache),
+                                       TKCS_BIND=ep["bind"], TKCS_PORT=str(ep["port"]),
                                        TKCS_RUNTIME_SHA256=rm.digest(pin),
                                        **adapter.environment_pins(directory))
     for key in ("StandardOutPath", "StandardErrorPath"):
@@ -91,12 +96,15 @@ def receipt_data(directory, pin):
 
 def candidate(layout, directory, pin=None):
     data, _ = read_original(layout.agents["ollama"])
-    job = render_granite(layout.home, managed_ollama(data), directory, adapter.hub(layout.home), pin)
+    site = layout.site()
+    job = render_granite(layout.home, managed_ollama(data, site), directory, site, pin)
     validate_runtime(job)
     return job
 
 
 def stage(layout, source, pin):
+    site = layout.site()
+    managed_ollama(read_original(layout.agents["ollama"])[0], site)
     m = bundle.verify(source, pin)
     directory = layout.releases / m["release"]
     for folder in (layout.releases.parent, layout.releases):
@@ -106,10 +114,11 @@ def stage(layout, source, pin):
     independent_python(layout.home)
     directory.mkdir(mode=0o700)  # No overwrite, resume or relocation of a partial venv.
     write_file(directory / "staging.sha256", pin.encode())
-    for name in (*m["scripts"], "model.json", "runtime.json", "lock.json"):
+    for name in (*m["scripts"], "runtime.json", "lock.json"):
         write_file(directory / name, (source / name).read_bytes(),
                    0o700 if name == "start-model.sh" else 0o600)
     rm.load(directory, pin)
+    write_file(directory / "model.json", adapter.model_bytes(Path(site["hub_cache"]), m))
     bundle.provision(directory, source, m)
     candidate(layout, directory, pin)
     write_file(directory / "approved.json", json.dumps(receipt_data(directory, pin)).encode())
@@ -118,15 +127,14 @@ def stage(layout, source, pin):
 
 def independent_python(home):
     executable = Path(sys.executable)
-    experiment = home / "kh16-r3"
-    if any(executable.is_relative_to(root)
-           or executable.resolve().is_relative_to(root.resolve())
-           or Path(sys.prefix).resolve().is_relative_to(root.resolve())
-           for root in (experiment, adapter.releases(home))):
-        raise Refused("use a permanent Python installation outside KH16 and Granite releases")
+    root = adapter.releases(home)
+    if (sys.prefix != sys.base_prefix or executable.is_relative_to(root)
+            or executable.resolve().is_relative_to(root.resolve())
+            or Path(sys.prefix).resolve().is_relative_to(root.resolve())):
+        raise Refused("use a permanent base Python outside Granite releases")
 
 
-def install(mac, directory, cache):
+def install(mac, directory):
     independent_python(mac.layout.home)
     layout = mac.layout
     current = layout.current
@@ -141,8 +149,9 @@ def install(mac, directory, cache):
         original = (current / "original.plist").read_bytes()
     else:
         original = existing
-    ollama = managed_ollama(original)
-    granite = render_granite(layout.home, ollama, directory, cache)
+    site = layout.site()
+    ollama = managed_ollama(original, site)
+    granite = render_granite(layout.home, ollama, directory, site)
     for job in (ollama, granite):
         validate_runtime(job)
 
@@ -156,13 +165,15 @@ def install(mac, directory, cache):
     entry = (SOURCE / "tkcs-inferencectl").read_bytes().split(b"\n", 1)[1]
     files = {
         "original.plist": original,
+        "site.json": json.dumps(site, sort_keys=True).encode(),
         "controller.py": (SOURCE / "controller.py").read_bytes(),
         "granite.py": (SOURCE / "granite.py").read_bytes(),
         "runtime_manifest.py": (SOURCE / "runtime_manifest.py").read_bytes(),
         "macos.py": (SOURCE / "macos.py").read_bytes(),
         "tkcs-inferencectl": f"#!{python} -I\n".encode() + entry,
     }
-    manifest = dict(mode=mode, original=hashlib.sha256(original).hexdigest(),
+    manifest = dict(site_sha256=hashlib.sha256(files["site.json"]).hexdigest(),
+                    mode=mode, original=hashlib.sha256(original).hexdigest(),
                     ollama=hashlib.sha256(managed).hexdigest(),
                     granite=hashlib.sha256(granite_data).hexdigest(),
                     granite_path=str(granite_path), selected=directory.name, previous=None)
@@ -322,9 +333,10 @@ def main():
     for action in ("install", "check-granite"):
         add = commands.add_parser(action, allow_abbrev=False)
         add.add_argument("--granite-dir", type=Path, required=True)
-        add.add_argument("--hub-cache", type=Path, required=True)
+        add.add_argument("--site", type=Path)
     commands.add_parser("uninstall")
     add = commands.add_parser("stage", allow_abbrev=False)
+    add.add_argument("--site", type=Path)
     add.add_argument("bundle", type=Path)
     add.add_argument("sha256")
     for action in ("activate", "rollback", "recover-activation", "remove"):
@@ -342,18 +354,19 @@ def main():
             folder.mkdir(mode=0o700, exist_ok=True)
         adapter.trusted(layout.home, layout.root)
         with layout.lock():
+            if getattr(args, "site", None) is not None:
+                check_private(args.site)
+                layout.initial_site = rm.read_json(args.site)
             mac = Mac(layout)
             if args.action != "recover-activation":
                 controller.no_pending(layout)
             if args.action == "stage":
                 print(stage(layout, args.bundle, args.sha256))
             elif args.action == "check-granite":
-                if args.hub_cache != adapter.hub(layout.home):
-                    raise Refused("use the worker shared Hub cache")
                 candidate(layout, args.granite_dir)
                 print("Granite offline preflight passed")
             elif args.action == "install":
-                install(mac, args.granite_dir, args.hub_cache)
+                install(mac, args.granite_dir)
                 print(layout.current / "tkcs-inferencectl")
             elif args.action == "uninstall":
                 uninstall(mac)

@@ -14,7 +14,7 @@ from unittest.mock import patch, MagicMock
 
 import controller as ctl
 import deploy
-from tests import kh16_fixture as granite
+from tests import runtime_fixture as granite
 import macos
 from macos import Layout, Mac, Refused
 
@@ -39,15 +39,15 @@ class SimulatedHost:
     def processes(self):
         table = {os.getpid(): (1, "tkcs-inferencectl")}
         if self.jobs.get("ollama"):
-            table[41] = (1, "/opt/homebrew/bin/ollama serve")
-            table[42] = (41, "/opt/homebrew/bin/ollama runner --model /cache/file")
+            table[41] = (1, "/local/bin/ollama serve")
+            table[42] = (41, "/local/bin/ollama runner --model /cache/file")
         if self.jobs.get("granite"):
             table[51] = (1, "/bin/bash /local/start-model.sh")
             table[52] = (51, "python /local/serve_granite.py")
         return {**table, **self.extra}
 
     def listening(self, port):
-        name = "ollama" if port == 11434 else "granite"
+        name = next(n for n in macos.RUNTIMES if self.mac.layout.initial_site[n]["port"] == port)
         if name in self.endpoints:
             return self.endpoints[name]
         if self.jobs.get(name):
@@ -107,8 +107,18 @@ class SimulatedHost:
             return result(out="".join(f"{p} {parent} {cmd}\n"
                                       for p, (parent, cmd) in self.processes().items()))
         if argv[0] == "/usr/sbin/lsof":
-            pid = self.listening(int(argv[3].split(":")[1]))
-            return result(out=str(pid)) if pid else result(1)
+            site = self.mac.layout.initial_site
+            if argv[3] == "-iTCP":
+                pid = int(argv[4][2:])
+                name = next(n for n, owner in self.jobs.items() if owner == pid)
+                port = site[name]["port"]
+                if self.listening(port) != pid:
+                    return result(1)
+            else:
+                port = int(argv[3].split(":")[1])
+                pid = self.listening(port)
+            address = next(site[n]["bind"] for n in macos.RUNTIMES if site[n]["port"] == port)
+            return result(out=f"p{pid}\nf5\nn{address}:{port}\n") if pid else result(1)
         if argv[0] == "/usr/bin/curl":
             assert "--noproxy" in argv and "-q" == argv[1]
             name = "ollama" if argv[-1].endswith("/api/ps") else "granite"
@@ -134,12 +144,16 @@ class Fixture(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         home = self.home = Path(tmp.name)
         layout = self.layout = Layout(home)
+        self.settings = layout.initial_site = dict(
+            hub_cache=str(home / ".cache/huggingface/hub"),
+            ollama=dict(bind="192.0.2.10", probe="192.0.2.10", port=11434),
+            granite=dict(bind="192.0.2.10", probe="192.0.2.10", port=8095))
         self.mac = Mac(layout)
         self.host = SimulatedHost(self.mac)
         layout.root.mkdir(parents=True, mode=0o700)
         self.path = layout.agents["ollama"]
         self.path.parent.mkdir(parents=True)
-        self.granite = layout.releases / "kh16-r3"
+        self.granite = layout.releases / "granite-docling-v2-2b-r1"
         self.granite.mkdir(parents=True, mode=0o700)
         (home / "ollama").write_text("#!/bin/sh\nexit 1\n")
         (home / "ollama").chmod(0o700)
@@ -149,14 +163,13 @@ class Fixture(unittest.TestCase):
             "Label": "name.tkcs.ollama",
             "ProgramArguments": [str(home / "ollama"), "serve"],
             "RunAtLoad": True, "KeepAlive": {"SuccessfulExit": False},
-            "EnvironmentVariables": {"OLLAMA_KEEP_ALIVE": "-1", "TEST": "private"},
+            "EnvironmentVariables": {"OLLAMA_HOST": "192.0.2.10:11434", "OLLAMA_KEEP_ALIVE": "-1", "TEST": "private"},
             "StandardOutPath": str(home / "stdout"),
             "StandardErrorPath": str(home / "stderr"),
         }, fmt=plistlib.FMT_BINARY)
         self.path.write_bytes(self.original)
         self.path.chmod(0o644)
-        for mock in (patch.object(deploy, "OLLAMA", str(home / "ollama")),
-                     patch.object(ctl, "worker_home", return_value=home),
+        for mock in (patch.object(ctl, "worker_home", return_value=home),
                      patch.object(macos, "run", self.host.run),
                      patch.object(macos.socket, "socket"),
                      patch.object(macos.socket, "create_connection", self.host.connect)):
@@ -165,7 +178,7 @@ class Fixture(unittest.TestCase):
 
     def install(self):
         with self.layout.lock():
-            deploy.install(self.mac, self.granite, self.cache)
+            deploy.install(self.mac, self.granite)
 
 
 class Transitions(Fixture):
@@ -299,7 +312,7 @@ except Refused as exc:
             self.select("documents", drained=True)
         self.assertFalse(self.host.changes)
 
-    def test_incomplete_kh16_layout_refused_before_any_launchctl_change(self):
+    def test_incomplete_release_layout_refused_before_any_launchctl_change(self):
         self.host.jobs["ollama"] = 41
         for filename in ("start-model.sh", "serve_granite.py", "model.json", ".venv/bin/python",
                          ".venv/pyvenv.cfg", ".venv/bin/activate"):
@@ -364,7 +377,7 @@ except Refused as exc:
             metadata.write_text(content)
             with self.assertRaises(Refused):
                 self.select("documents", drained=True)
-        metadata.write_text(json.dumps(self.info))
+        metadata.write_text(json.dumps(self.info, sort_keys=True))
         real = self.snapshot.rename(self.snapshot.parent / "different-revision")
         self.snapshot.symlink_to(real, target_is_directory=True)
         with self.assertRaisesRegex(Refused, "pinned cache"):
@@ -595,7 +608,7 @@ except Refused as exc:
         self.assertEqual(data["runtimes"]["granite"]["configured_revision"], granite.REVISION)
         self.assertEqual(data["runtimes"]["ollama"]["loaded_models"], [{"name": "qwen4:coder64k"}])
         self.assertEqual(self.cli("health")[0], 0)
-        for name in macos.PORTS:
+        for name in macos.RUNTIMES:
             self.assertEqual(self.cli("logs", name), (0, "log line\nlog line\n", ""))
         self.host.jobs.clear()
         self.assertEqual(self.cli("health")[0], 1)
@@ -789,8 +802,10 @@ except Refused as exc:
 class Deployment(Fixture):
     def test_preinstall_check_needs_no_bootout_or_installation(self):
         self.host.jobs["ollama"] = 41
+        site = self.home / "site.json"
+        macos.write_file(site, json.dumps(self.settings).encode())
         args = ["deploy.py", "check-granite", "--granite-dir", str(self.granite),
-                "--hub-cache", str(self.cache)]
+                "--site", str(site)]
         with patch.object(deploy, "worker_home", return_value=self.home), patch.object(sys, "argv", args):
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(deploy.main(), 0)
@@ -809,7 +824,7 @@ class Deployment(Fixture):
         original.update(KeepAlive=True, StandardOutPath=str(logs / "ollama.out.log"),
                         StandardErrorPath=str(logs / "ollama.err.log"), EnvironmentVariables={
                             "HOME": str(self.home), "OLLAMA_CONTEXT_LENGTH": "65536",
-                            "OLLAMA_FLASH_ATTENTION": "1", "OLLAMA_HOST": "192.168.121.102:11434",
+                            "OLLAMA_FLASH_ATTENTION": "1", "OLLAMA_HOST": "192.0.2.10:11434",
                             "OLLAMA_KEEP_ALIVE": "-1", "OLLAMA_KV_CACHE_TYPE": "q8_0",
                             "OLLAMA_MAX_LOADED_MODELS": "1", "OLLAMA_NO_CLOUD": "1",
                             "OLLAMA_NUM_PARALLEL": "1",
@@ -850,7 +865,7 @@ class Deployment(Fixture):
         self.assertEqual(plistlib.loads(archived.read_bytes()), granite)
         self.assertFalse(self.host.changes)
 
-    def test_install_refuses_live_experiment_and_missing_cache(self):
+    def test_install_refuses_unmanaged_server_and_missing_cache(self):
         self.host.extra[92] = (1, "python serve_granite.py")
         with self.assertRaisesRegex(Refused, "maintenance"):
             self.install()

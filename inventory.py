@@ -1,4 +1,4 @@
-"""Read-only inventory. Run with the experimental Python using -I -B."""
+"""Read-only inventory. Run with the isolated environment's Python using -I -B."""
 
 from importlib.metadata import distributions
 import json
