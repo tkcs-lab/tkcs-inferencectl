@@ -157,6 +157,8 @@ For each disruptive action, prevent new submissions, verify with the operator th
 
 Re-selecting a healthy mode keeps its PID. Re-selecting an active but unready mode fails without restarting it, even with `--drained`. For a deliberate restart, drain, explicitly select standby, verify release, then select the desired mode. When starting a dormant job, expect the controller to boot out the old registration and bootstrap the checked plist before kickstart.
 
+`--timeout` sets one startup budget, including registration and readiness (default 180 seconds, range 1–900). Allow separate time for preflight and outgoing release. After one kickstart the controller can wait for a managed process to open its listener and answer probes. If the socket appears between inspection and a probe, the controller checks both runtimes again. A response alone cannot establish ownership. Failed inspection, competing activity, target exit or an identity or configuration mismatch can end the request early.
+
 The private `current/transitions.jsonl` contains time, mode, event and sanitized failure text. It excludes requests and command output. Runtime logs can contain sensitive data from the existing applications. Keep them local, restrict access and include them in the site's log retention plan. Retain the controller directory at 0700, lock, state, audit and Granite log files at 0600. Use the installer-generated absolute Python entry point for SSH.
 
 ## Failure and interruption
@@ -167,9 +169,16 @@ The private `current/transitions.jsonl` contains time, mode, event and sanitized
 - **Lock busy.** Wait for the invocation to finish and inspect status. Do not unlink the lock.
 - **Connection lost.** Reconnect and inspect. launchd jobs persist across SSH disconnect. A lost CLI may leave a transition interrupted. With the writer gone, inspect PIDs, ownership, ports and logs. Review `"$ctl" mode standby --dry-run`. If safe, explicitly reconcile with `"$ctl" mode standby --recover`, adding `--drained` only after verified drain if an active runtime must stop. Recovery also supports either active selection. It cannot bypass other safeguards.
 - **Stop failed or old PIDs remain.** Do not start anything. Wait and inspect the captured PIDs, their parents and listeners. An orphan or PID reuse can block progress. Resolve through the owning operator. Do not kill unrelated processes or clear the journal to force a switch.
-- **Startup failed or timed out.** The incoming job may still be warming up. Do not start the other runtime. Check status and logs. If it becomes healthy, explicitly reselect the same mode to record success. Otherwise drain and return to standby when safe. Correct the cause before retrying.
+- **Startup failed or timed out.** Keep submissions paused. The incoming job may still be warming up. Do not start the other runtime. Check status and logs. If readiness returns, follow [explicit reconciliation](#explicit-reconciliation). Otherwise drain and return to standby when safe. Correct the cause before retrying.
 - **Unknown, inconsistent or unmanaged.** Pause both workflows. Check GUI login, local address, launchctl job paths, service overrides, `ps -axww -o pid=,ppid=,command=`, listeners and plist integrity locally. Resolve bypasses with their owners under maintenance. If the controller cannot verify ownership, it refuses even standby. Restore reviewed configuration or use owner-approved manual shutdown, then verify both sides independently.
 - **Logout or reboot.** Re-establish the worker GUI login. Both labels can appear in launchctl as `not running`. Neither should have a PID or listener even if the journal still requests an active mode. Review any discrepancy and manually choose the desired mode.
+
+### Explicit reconciliation
+
+After a failed documents start, inspect `"$ctl" status --json`. A later healthy Granite can own the host while the recorded failure keeps overall `healthy=false`. Confirm idle transition state, requested, active and observed modes all `documents`, verified PID and listener, matching identity and configuration, healthy controller and active runtime, and full Ollama release. Resolve any other errors first.
+
+1. Note the PID and run `"$ctl" mode documents --dry-run`. Proceed only for exactly `record documents`.
+2. Run `"$ctl" mode documents` once. Check `"$ctl" health` and status for overall success with the same PID. Verify the original failure remains in `current/transitions.jsonl` followed by new `started` and `success` events. This records the verified mode without a restart. Reserve `--recover` for interrupted transitions.
 
 ### Damaged Granite package
 
@@ -204,6 +213,16 @@ Keep the controller installed. Use its matching checkout. No step selects a work
 1. Pause submissions, drain and select standby. Confirm full release. If a dormant label is still registered after login or failed startup, inspect its exact path and inactive state first. Boot out only the verified dormant job, e.g. `launchctl bootout "$domain/name.tkcs.ollama"` or `launchctl bootout "$domain/name.tkcs.granite"`. Both labels must be absent.
 2. From the checkout run `"$py" -E -s -B deploy.py uninstall`. Repetition is safe. The original Ollama plist and mode are restored, the verified Granite plist moves out of LaunchAgents into a private `rollback-*/` archive alongside the retired controller directory, and existing runtime logs, cache and staged assets remain intact. Preserve audit history and remove retired files under the site's retention policy. The lock stays in place. If drift is detected, compare the live configuration and backup privately before any manual restoration.
 3. Check `plutil -lint "$ollama"`. Check original login and restart behavior before restoring service. To explicitly restore previous Ollama service now, verify Granite is absent first, then `launchctl bootstrap "$domain" "$ollama"`. Check status with launchctl and the existing endpoint. Use `launchctl kickstart "$domain/name.tkcs.ollama"` only if dormant and a start is intended. For an upgrade, stay offline and install the new version before resuming work.
+
+## KH18.2e controller replacement and hardware reacceptance
+
+Use the approved offline window as `worker`. Keep both firewalls enabled. Stop on any unexpected result and retain private timing, PID, status and journal evidence.
+
+1. Retain the old and new approved checkouts, base Python, original Ollama plist and mode, private site file outside `current`, selected release, bundle, independent pin and any previous selection. From the new checkout verify the bundle and run `"$py" -E -s -B deploy.py check-granite --granite-dir "$runtime"` against the installed site before stopping anything. Keep the staged release and cache in place.
+2. Pause work, resolve any interruptions, confirm full drain and select `"$ctl" mode standby --drained`. Follow [controller removal](#remove-or-replace-the-controller) steps 1–2 from the old checkout. Verify both jobs unloaded, PIDs gone and ports closed. Preserve the printed rollback archive including `retired/transitions.jsonl`. Verify original Ollama bytes and mode. Keep the GUI session stable and leave Ollama unloaded.
+3. From the new checkout repeat [installation](#install-in-the-approved-offline-window) steps 2–3 with the unchanged `--granite-dir "$runtime" --site "$site"`. Check both plists, backup, site, release pin, schema 1, version `18.2e` and healthy standby. The new installation starts a fresh journal and has no previous Granite selection. Never overwrite `current` or copy back retired state.
+4. Start coding, verify synthetic inference and check that a documents switch without drain acknowledgement is refused with unchanged PID. After confirmed drain run `time "$ctl" mode documents --drained --timeout 300`. Verify complete Ollama release before Granite starts, a single Granite start, correct listener and identity, successful local and authorized client `/healthz` checks and the expected model at `/v1/models`, and a successful transition with all three modes matching and overall health true. Repeat documents selection and verify PID stability. If startup fails, record a failed acceptance even if [explicit reconciliation](#explicit-reconciliation) later succeeds.
+5. After document drain verify the return to coding and complete the applicable [acceptance checks](acceptance.md) before reopening work. For controller rollback repeat steps 1–3 with checkout roles reversed, using the installed checkout for uninstall and the retained prior checkout for reinstall. Preserve both archives and recheck the prior version, standby and intended workload before resuming. `deploy.py rollback` changes the Granite selection only.
 
 ## Change the Hub cache on the same Mac
 
